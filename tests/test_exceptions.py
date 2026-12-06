@@ -11,6 +11,7 @@ from smbprotocol.exceptions import (
     ErrorContextId,
     IpAddrType,
     NetworkNameDelegated,
+    NoLogonServers,
     SMB2ErrorContextResponse,
     SMB2ErrorResponse,
     SMB2MoveDstIpAddrStructure,
@@ -140,6 +141,27 @@ class TestSMBResponseException:
             assert exc.message == exp_resp
             assert str(exc) == exp_resp
             assert exc.status == NtStatus.STATUS_DISK_FULL
+
+    def test_throw_no_logon_servers(self):
+        error_resp = SMB2ErrorResponse()
+        header = self._get_header(error_resp, NtStatus.STATUS_NO_LOGON_SERVERS)
+        with pytest.raises(NoLogonServers) as exc_info:
+            raise SMBResponseException(header)
+
+        exc = exc_info.value
+        assert exc.error_details == []
+        exp_resp = (
+            "Received unexpected status from the server: There are currently no logon servers available to "
+            "service the logon request. (3221225566) STATUS_NO_LOGON_SERVERS: 0xc000005e"
+        )
+        assert exc.message == exp_resp
+        assert str(exc) == exp_resp
+        assert exc.status == NtStatus.STATUS_NO_LOGON_SERVERS
+
+        direct = NoLogonServers()
+        assert isinstance(direct, NoLogonServers)
+        assert direct.status == NtStatus.STATUS_NO_LOGON_SERVERS
+        assert str(direct) == exp_resp
 
     def test_throw_exception_without_header(self):
         actual = NetworkNameDelegated()
