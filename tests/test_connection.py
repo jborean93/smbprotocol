@@ -29,6 +29,7 @@ from smbprotocol.connection import (
     SMB2TransformHeader,
     SMB3NegotiateRequest,
 )
+from smbprotocol.create_contexts import LeaseState
 from smbprotocol.exceptions import (
     NtStatus,
     SMB2ErrorResponse,
@@ -45,6 +46,7 @@ from smbprotocol.header import (
 from smbprotocol.ioctl import SMB2IOCTLRequest
 from smbprotocol.open import (
     LeaseBreakFlags,
+    SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
     SMB2OplockBreakNotification,
 )
@@ -63,11 +65,41 @@ def _unsolicited_message(command, data, credit_response=0):
     return header.pack()
 
 
-def _lease_break():
+def _lease_break(ack_required=True, new_state=LeaseState.SMB2_LEASE_NONE):
     notification = SMB2LeaseBreakNotification()
-    notification["flags"].set_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED)
+    if ack_required:
+        notification["flags"].set_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED)
     notification["lease_key"] = b"\x11" * 16
+    notification["current_lease_state"] = (
+        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING
+    )
+    notification["new_lease_state"] = new_state
     return notification.pack()
+
+
+def _connection_with_lease_open(mocker, lease_key):
+    """Returns a Connection with one session that has an open holding the lease and one open without a lease."""
+    connection = Connection(uuid.uuid4(), "server", 445, True)
+
+    lease_open = mocker.MagicMock()
+    lease_open.lease_key = lease_key
+    lease_open.lease_state = (
+        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING
+    )
+    lease_open.tree_connect.session.session_id = 1
+    lease_open.tree_connect.tree_connect_id = 2
+
+    other_open = mocker.MagicMock()
+    other_open.lease_key = None
+    other_open.lease_state = None
+
+    session = mocker.MagicMock()
+    session.open_table = {b"\x01" * 16: other_open, b"\x02" * 16: lease_open}
+    connection.session_table[1] = session
+
+    connection.send = mocker.MagicMock()
+    connection.transport = mocker.MagicMock()
+    return connection, lease_open, other_open
 
 
 def _oplock_break():
@@ -1150,11 +1182,14 @@ class TestConnection:
             connection.receive(None)
 
     @pytest.mark.parametrize(
-        "data, notification",
-        [(_lease_break(), SMB2LeaseBreakNotification), (_oplock_break(), SMB2OplockBreakNotification)],
+        "data, expected_log",
+        [
+            (_lease_break(), "with no remaining opens, nothing to acknowledge"),
+            (_oplock_break(), "Received oplock break"),
+        ],
         ids=["lease", "oplock"],
     )
-    def test_message_worker_break_notification(self, mocker, caplog, data, notification):
+    def test_message_worker_break_notification(self, mocker, caplog, data, expected_log):
         connection = Connection(uuid.uuid4(), "server", 445, True)
 
         mock_transport = mocker.MagicMock()
@@ -1167,7 +1202,69 @@ class TestConnection:
         assert connection._t_exc is None
         assert mock_transport.close.call_count == 0
         assert connection.sequence_window == {"low": 0, "high": 1}
-        assert f"Received {notification.__name__}" in caplog.text
+        assert expected_log in caplog.text
+
+    def test_message_worker_lease_break_acknowledged(self, mocker):
+        connection, lease_open, other_open = _connection_with_lease_open(mocker, b"\x11" * 16)
+        new_state = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break(new_state=new_state)),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 1
+        ack = connection.send.call_args[0][0]
+        assert isinstance(ack, SMB2LeaseBreakAcknowledgment)
+        assert ack["lease_key"].get_value() == b"\x11" * 16
+        assert ack["lease_state"].get_value() == new_state
+        assert connection.send.call_args[1] == {"sid": 1, "tid": 2}
+        connection.send.return_value.message.__setitem__.assert_called_once_with("reserved", 1)
+
+        assert lease_open.lease_state == new_state
+        assert other_open.lease_state is None
+
+    def test_message_worker_lease_break_no_ack_required(self, mocker):
+        connection, lease_open, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break(ack_required=False)),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 0
+        assert lease_open.lease_state == LeaseState.SMB2_LEASE_NONE
+
+    def test_message_worker_lease_break_unknown_lease(self, mocker):
+        connection, lease_open, _ = _connection_with_lease_open(mocker, b"\x22" * 16)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break()),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 0
+        assert lease_open.lease_state == (
+            LeaseState.SMB2_LEASE_READ_CACHING
+            | LeaseState.SMB2_LEASE_HANDLE_CACHING
+            | LeaseState.SMB2_LEASE_WRITE_CACHING
+        )
+
+    def test_message_worker_lease_break_ack_failure(self, mocker, caplog):
+        connection, _, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        connection.send.side_effect = SMBException("Request requires 1 credits but only 0 credits are available")
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break()),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.transport.close.call_count == 0
+        assert "Failed to process unsolicited message from the server" in caplog.text
 
     def test_message_worker_break_notification_credits(self, mocker):
         connection = Connection(uuid.uuid4(), "server", 445, True)

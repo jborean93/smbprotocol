@@ -35,7 +35,9 @@ from smbprotocol.header import (
     SMB2HeaderResponse,
 )
 from smbprotocol.open import (
+    LeaseBreakFlags,
     Open,
+    SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
     SMB2OplockBreakNotification,
 )
@@ -1489,15 +1491,69 @@ class Connection:
         structure_size = struct.unpack("<H", b_data[:2])[0]
         if structure_size == 44:
             notification = SMB2LeaseBreakNotification()
+            process_break = self._process_lease_break
         elif structure_size == 24:
             notification = SMB2OplockBreakNotification()
+            process_break = self._process_oplock_break
         else:
             log.warning("Discarding SMB2 OPLOCK_BREAK notification with unknown structure size %d", structure_size)
             return
 
         notification.unpack(b_data)
-        log.info("Received %s, acknowledging breaks is not supported", type(notification).__name__)
         log.debug("%s", notification)
+        process_break(notification)
+
+    def _iter_opens(self):
+        """
+        Yields every open across all the sessions of this connection. The tables are copied first as the thread
+        that owns an open can add or remove entries while this runs on the receive thread.
+        """
+        for session in list(self.session_table.values()):
+            yield from list(session.open_table.values())
+
+    def _process_oplock_break(self, notification):
+        """
+        Processes an Oplock Break Notification as per [MS-SMB2] 3.2.5.19.1.
+
+        :param notification: The SMB2OplockBreakNotification received from the server.
+        """
+        log.info("Received oplock break, acknowledging oplock breaks is not implemented yet")
+
+    def _process_lease_break(self, notification):
+        """
+        Processes a Lease Break Notification as per [MS-SMB2] 3.2.5.19.2. The library does not cache any data for an
+        open so there is nothing to flush and the break is acknowledged with the state the server requested.
+
+        :param notification: The SMB2LeaseBreakNotification received from the server.
+        """
+        lease_key = notification["lease_key"].get_value()
+        new_state = notification["new_lease_state"].get_value()
+
+        lease_opens = [open for open in self._iter_opens() if open.lease_key == lease_key]
+        for open in lease_opens:
+            open.lease_state = new_state
+
+        if not notification["flags"].has_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED):
+            log.info("Received lease break for %s to state %d", lease_key.hex(), new_state)
+            return
+
+        # Closing every open of the lease is an implicit acknowledgment of the break.
+        if not lease_opens:
+            log.info("Received lease break for %s with no remaining opens, nothing to acknowledge", lease_key.hex())
+            return
+
+        log.info("Acknowledging lease break for %s to state %d", lease_key.hex(), new_state)
+        ack = SMB2LeaseBreakAcknowledgment()
+        ack["lease_key"] = lease_key
+        ack["lease_state"] = new_state
+
+        # The notification has no SessionId or TreeId, the ack must be sent on those of an open with the lease.
+        tree = lease_opens[0].tree_connect
+        request = self.send(ack, sid=tree.session.session_id, tid=tree.tree_connect_id)
+
+        # Nothing waits for the response, mark it like the keepalive echo so it is dropped from the outstanding
+        # requests when received. This runs on the receive thread so the response cannot be processed before then.
+        request.message["reserved"] = 1
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]
