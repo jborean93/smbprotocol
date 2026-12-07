@@ -12,6 +12,7 @@ from smbprotocol import Dialects
 from smbprotocol.connection import Connection
 from smbprotocol.create_contexts import (
     CreateContextName,
+    LeaseState,
     SMB2CreateAllocationSize,
     SMB2CreateContextRequest,
     SMB2CreateQueryMaximalAccessRequest,
@@ -49,6 +50,7 @@ from smbprotocol.open import (
     FilePipePrinterAccessMask,
     ImpersonationLevel,
     InfoType,
+    LeaseBreakFlags,
     LockFlags,
     Open,
     ReadWriteChannel,
@@ -60,9 +62,15 @@ from smbprotocol.open import (
     SMB2CreateResponse,
     SMB2FlushRequest,
     SMB2FlushResponse,
+    SMB2LeaseBreakAcknowledgment,
+    SMB2LeaseBreakNotification,
+    SMB2LeaseBreakResponse,
     SMB2LockElement,
     SMB2LockRequest,
     SMB2LockResponse,
+    SMB2OplockBreakAcknowledgment,
+    SMB2OplockBreakNotification,
+    SMB2OplockBreakResponse,
     SMB2QueryDirectoryRequest,
     SMB2QueryDirectoryResponse,
     SMB2QueryInfoRequest,
@@ -1182,6 +1190,255 @@ class TestSMB2SetInfoResponse:
         assert actual["structure_size"].get_value() == 2
 
 
+class TestSMB2OplockBreakNotification:
+    def test_create_message(self):
+        message = SMB2OplockBreakNotification()
+        message["oplock_level"] = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II
+        message["file_id"] = b"\xff" * 16
+        expected = (
+            b"\x18\x00"
+            b"\x01"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual = message.pack()
+        assert len(message) == 24
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2OplockBreakNotification()
+        data = (
+            b"\x18\x00"
+            b"\x01"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual.unpack(data)
+        assert len(actual) == 24
+        assert actual["structure_size"].get_value() == 24
+        assert actual["oplock_level"].get_value() == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II
+        assert actual["reserved"].get_value() == 0
+        assert actual["reserved2"].get_value() == 0
+        assert actual["file_id"].get_value() == b"\xff" * 16
+
+
+class TestSMB2OplockBreakAcknowledgment:
+    def test_create_message(self):
+        message = SMB2OplockBreakAcknowledgment()
+        message["oplock_level"] = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE
+        message["file_id"] = b"\xff" * 16
+        expected = (
+            b"\x18\x00"
+            b"\x08"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual = message.pack()
+        assert len(message) == 24
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2OplockBreakAcknowledgment()
+        data = (
+            b"\x18\x00"
+            b"\x08"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual.unpack(data)
+        assert len(actual) == 24
+        assert actual["structure_size"].get_value() == 24
+        assert actual["oplock_level"].get_value() == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE
+        assert actual["reserved"].get_value() == 0
+        assert actual["reserved2"].get_value() == 0
+        assert actual["file_id"].get_value() == b"\xff" * 16
+
+
+class TestSMB2OplockBreakResponse:
+    def test_create_message(self):
+        message = SMB2OplockBreakResponse()
+        message["oplock_level"] = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+        message["file_id"] = b"\xff" * 16
+        expected = (
+            b"\x18\x00"
+            b"\x00"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual = message.pack()
+        assert len(message) == 24
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2OplockBreakResponse()
+        data = (
+            b"\x18\x00"
+            b"\x00"
+            b"\x00"
+            b"\x00\x00\x00\x00"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        )
+        actual.unpack(data)
+        assert len(actual) == 24
+        assert actual["structure_size"].get_value() == 24
+        assert actual["oplock_level"].get_value() == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+        assert actual["reserved"].get_value() == 0
+        assert actual["reserved2"].get_value() == 0
+        assert actual["file_id"].get_value() == b"\xff" * 16
+
+
+class TestSMB2LeaseBreakNotification:
+    def test_create_message(self):
+        message = SMB2LeaseBreakNotification()
+        message["new_epoch"] = 2
+        message["flags"].set_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED)
+        message["lease_key"] = b"\x11" * 16
+        message["current_lease_state"] = (
+            LeaseState.SMB2_LEASE_READ_CACHING
+            | LeaseState.SMB2_LEASE_HANDLE_CACHING
+            | LeaseState.SMB2_LEASE_WRITE_CACHING
+        )
+        message["new_lease_state"] = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        expected = (
+            b"\x2c\x00"
+            b"\x02\x00"
+            b"\x01\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x07\x00\x00\x00"
+            b"\x03\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+        )
+        actual = message.pack()
+        assert len(message) == 44
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2LeaseBreakNotification()
+        data = (
+            b"\x2c\x00"
+            b"\x02\x00"
+            b"\x01\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x07\x00\x00\x00"
+            b"\x03\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+        )
+        actual.unpack(data)
+        assert len(actual) == 44
+        assert actual["structure_size"].get_value() == 44
+        assert actual["new_epoch"].get_value() == 2
+        assert actual["flags"].get_value() == LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED
+        assert actual["lease_key"].get_value() == b"\x11" * 16
+        assert actual["current_lease_state"].get_value() == (
+            LeaseState.SMB2_LEASE_READ_CACHING
+            | LeaseState.SMB2_LEASE_HANDLE_CACHING
+            | LeaseState.SMB2_LEASE_WRITE_CACHING
+        )
+        assert actual["new_lease_state"].get_value() == (
+            LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        )
+        assert actual["break_reason"].get_value() == 0
+        assert actual["access_mask_hint"].get_value() == 0
+        assert actual["share_mask_hint"].get_value() == 0
+
+
+class TestSMB2LeaseBreakAcknowledgment:
+    def test_create_message(self):
+        message = SMB2LeaseBreakAcknowledgment()
+        message["lease_key"] = b"\x11" * 16
+        message["lease_state"] = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        expected = (
+            b"\x24\x00"
+            b"\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x03\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        actual = message.pack()
+        assert len(message) == 36
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2LeaseBreakAcknowledgment()
+        data = (
+            b"\x24\x00"
+            b"\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x03\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        actual.unpack(data)
+        assert len(actual) == 36
+        assert actual["structure_size"].get_value() == 36
+        assert actual["reserved"].get_value() == 0
+        assert actual["flags"].get_value() == 0
+        assert actual["lease_key"].get_value() == b"\x11" * 16
+        assert actual["lease_state"].get_value() == (
+            LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        )
+        assert actual["lease_duration"].get_value() == 0
+
+
+class TestSMB2LeaseBreakResponse:
+    def test_create_message(self):
+        message = SMB2LeaseBreakResponse()
+        message["lease_key"] = b"\x11" * 16
+        message["lease_state"] = LeaseState.SMB2_LEASE_READ_CACHING
+        expected = (
+            b"\x24\x00"
+            b"\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x01\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        actual = message.pack()
+        assert len(message) == 36
+        assert actual == expected
+
+    def test_parse_message(self):
+        actual = SMB2LeaseBreakResponse()
+        data = (
+            b"\x24\x00"
+            b"\x00\x00"
+            b"\x00\x00\x00\x00"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x11\x11\x11\x11\x11\x11\x11\x11"
+            b"\x01\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        actual.unpack(data)
+        assert len(actual) == 36
+        assert actual["structure_size"].get_value() == 36
+        assert actual["reserved"].get_value() == 0
+        assert actual["flags"].get_value() == 0
+        assert actual["lease_key"].get_value() == b"\x11" * 16
+        assert actual["lease_state"].get_value() == LeaseState.SMB2_LEASE_READ_CACHING
+        assert actual["lease_duration"].get_value() == 0
+
+
 class TestSMB2LockRequest:
     def test_create_message(self):
         lock = SMB2LockElement()
@@ -1625,6 +1882,9 @@ class TestOpen:
                 assert isinstance(out_cont[0], SMB2CreateResponseLease)
             else:
                 assert isinstance(out_cont[0], SMB2CreateResponseLeaseV2)
+
+            assert open.lease_key == lease_request["lease_key"].get_value()
+            assert open.lease_state == LeaseState.SMB2_LEASE_READ_CACHING
         finally:
             connection.disconnect(True)
 
@@ -2595,3 +2855,59 @@ class TestOpen:
         Open._close_response(closing_open, mocker.MagicMock())
 
         assert not closing_open._connected
+
+    @pytest.mark.parametrize("lease_version", ["v1", "v2"])
+    def test_create_response_records_lease(self, mocker, lease_version):
+        lease_response = SMB2CreateResponseLease() if lease_version == "v1" else SMB2CreateResponseLeaseV2()
+        lease_response["lease_key"] = b"\x11" * 16
+        lease_response["lease_state"] = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        if lease_version == "v2":
+            lease_response["parent_lease_key"] = b"\x00" * 16
+
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE, [lease_response])
+        open._create_response(mocker.MagicMock())
+
+        assert open.lease_key == b"\x11" * 16
+        assert open.lease_state == LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+
+    def test_create_response_no_lease(self, mocker):
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
+        open._create_response(mocker.MagicMock())
+
+        assert open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
+        assert open.lease_key is None
+        assert open.lease_state is None
+
+    def test_create_response_clears_previous_lease(self, mocker):
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, [])
+        open.lease_key = b"\x11" * 16
+        open.lease_state = LeaseState.SMB2_LEASE_READ_CACHING
+        open._create_response(mocker.MagicMock())
+
+        assert open.lease_key is None
+        assert open.lease_state is None
+
+
+def _open_with_create_response(mocker, oplock_level, contexts):
+    """Returns an Open whose connection answers the next receive with a CREATE response with these values."""
+    create_response = SMB2CreateResponse()
+    create_response["oplock_level"] = oplock_level
+    create_response["create_action"] = CreateAction.FILE_OPENED
+    create_response["creation_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["last_access_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["last_write_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["change_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["file_id"] = b"\xff" * 16
+
+    buffer = []
+    for context in contexts:
+        create_context = SMB2CreateContextRequest()
+        create_context["buffer_name"] = CreateContextName.SMB2_CREATE_REQUEST_LEASE
+        create_context["buffer_data"] = context
+        buffer.append(create_context)
+    create_response["buffer"] = buffer
+
+    tree = mocker.MagicMock()
+    tree.session.open_table = {}
+    tree.session.connection.receive.return_value = {"data": mocker.MagicMock(get_value=lambda: create_response.pack())}
+    return Open(tree, "file.txt")
