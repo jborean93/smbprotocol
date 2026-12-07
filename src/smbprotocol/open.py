@@ -5,7 +5,7 @@ import logging
 from collections import OrderedDict
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
-from smbprotocol.create_contexts import SMB2CreateContextRequest
+from smbprotocol.create_contexts import LeaseState, SMB2CreateContextRequest
 from smbprotocol.exceptions import FileClosed, SMBException, SMBUnsupportedFeature
 from smbprotocol.file_info import (  # While this shouldn't ever be removed, we need to keep this imported so we stay backwards compat. These were; originally defined here.
     FileAttributes,
@@ -256,6 +256,17 @@ class WriteFlags:
 
     SMB2_WRITEFLAG_WRITE_THROUGH = 0x00000001
     SMB2_WRITEFLAG_WRITE_UNBUFFERED = 0x00000002
+
+
+class LeaseBreakFlags:
+    """
+    [MS-SMB2] 2.2.23.2 Lease Break Notification - Flags
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/9abe6f73-f32f-4a23-998d-ee9da2b90e2e
+
+    Flags set by the server on a Lease Break Notification.
+    """
+
+    SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED = 0x01
 
 
 class LockFlags:
@@ -793,6 +804,150 @@ class SMB2QueryDirectoryRequest(Structure):
             is_next = result["next_entry_offset"].get_value() != 0
 
         return query_results
+
+
+class SMB2OplockBreakNotification(Structure):
+    """
+    [MS-SMB2] 2.2.23.1 Oplock Break Notification
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/90d23bb5-cbda-410e-a5c2-ca53674656c9
+
+    Sent by the server when an oplock on an open is being broken.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=24)),
+                ("oplock_level", EnumField(size=1, enum_type=RequestedOplockLevel)),
+                ("reserved", IntField(size=1)),
+                ("reserved2", IntField(size=4)),
+                ("file_id", BytesField(size=16)),
+            ]
+        )
+        super().__init__()
+
+
+class SMB2OplockBreakAcknowledgment(Structure):
+    """
+    [MS-SMB2] 2.2.24.1 Oplock Break Acknowledgment
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8b2f9f49-93de-479c-81c2-795b1059deea
+
+    Sent by the client in response to an Oplock Break Notification.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=24)),
+                ("oplock_level", EnumField(size=1, enum_type=RequestedOplockLevel)),
+                ("reserved", IntField(size=1)),
+                ("reserved2", IntField(size=4)),
+                ("file_id", BytesField(size=16)),
+            ]
+        )
+        super().__init__()
+
+
+class SMB2OplockBreakResponse(Structure):
+    """
+    [MS-SMB2] 2.2.25.1 Oplock Break Response
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/b43b5ee5-da3e-4d73-86ab-dcac3b354301
+
+    Sent by the server in response to an Oplock Break Acknowledgment.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=24)),
+                ("oplock_level", EnumField(size=1, enum_type=RequestedOplockLevel)),
+                ("reserved", IntField(size=1)),
+                ("reserved2", IntField(size=4)),
+                ("file_id", BytesField(size=16)),
+            ]
+        )
+        super().__init__()
+
+
+class SMB2LeaseBreakNotification(Structure):
+    """
+    [MS-SMB2] 2.2.23.2 Lease Break Notification
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/9abe6f73-f32f-4a23-998d-ee9da2b90e2e
+
+    Sent by the server when a lease is being broken.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=44)),
+                ("new_epoch", IntField(size=2)),
+                ("flags", FlagField(size=4, flag_type=LeaseBreakFlags)),
+                ("lease_key", BytesField(size=16)),
+                ("current_lease_state", FlagField(size=4, flag_type=LeaseState)),
+                ("new_lease_state", FlagField(size=4, flag_type=LeaseState)),
+                ("break_reason", IntField(size=4)),
+                ("access_mask_hint", IntField(size=4)),
+                ("share_mask_hint", IntField(size=4)),
+            ]
+        )
+        super().__init__()
+
+
+class SMB2LeaseBreakAcknowledgment(Structure):
+    """
+    [MS-SMB2] 2.2.24.2 Lease Break Acknowledgment
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/048aae06-3421-418b-85b3-0f7605749596
+
+    Sent by the client in response to a Lease Break Notification.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=36)),
+                ("reserved", IntField(size=2)),
+                ("flags", IntField(size=4)),
+                ("lease_key", BytesField(size=16)),
+                ("lease_state", FlagField(size=4, flag_type=LeaseState)),
+                ("lease_duration", IntField(size=8)),
+            ]
+        )
+        super().__init__()
+
+
+class SMB2LeaseBreakResponse(Structure):
+    """
+    [MS-SMB2] 2.2.25.2 Lease Break Response
+    https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/9c814bbb-43a2-46fe-94d8-d713a58cd702
+
+    Sent by the server in response to a Lease Break Acknowledgment.
+    """
+
+    COMMAND = Commands.SMB2_OPLOCK_BREAK
+
+    def __init__(self):
+        self.fields = OrderedDict(
+            [
+                ("structure_size", IntField(size=2, default=36)),
+                ("reserved", IntField(size=2)),
+                ("flags", IntField(size=4)),
+                ("lease_key", BytesField(size=16)),
+                ("lease_state", FlagField(size=4, flag_type=LeaseState)),
+                ("lease_duration", IntField(size=8)),
+            ]
+        )
+        super().__init__()
 
 
 class SMB2LockElement(Structure):
