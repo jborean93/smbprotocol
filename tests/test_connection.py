@@ -46,8 +46,10 @@ from smbprotocol.header import (
 from smbprotocol.ioctl import SMB2IOCTLRequest
 from smbprotocol.open import (
     LeaseBreakFlags,
+    RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
+    SMB2OplockBreakAcknowledgment,
     SMB2OplockBreakNotification,
 )
 from smbprotocol.session import Session
@@ -102,10 +104,30 @@ def _connection_with_lease_open(mocker, lease_key):
     return connection, lease_open, other_open
 
 
-def _oplock_break():
+def _oplock_break(new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE):
     notification = SMB2OplockBreakNotification()
+    notification["oplock_level"] = new_level
     notification["file_id"] = b"\xff" * 16
     return notification.pack()
+
+
+def _connection_with_oplock_open(mocker, oplock_level):
+    """Returns a Connection with one session that has an open with the file id b"\\xff" * 16 and the oplock level."""
+    connection = Connection(uuid.uuid4(), "server", 445, True)
+
+    oplock_open = mocker.MagicMock()
+    oplock_open.file_id = b"\xff" * 16
+    oplock_open.oplock_level = oplock_level
+    oplock_open.tree_connect.session.session_id = 1
+    oplock_open.tree_connect.tree_connect_id = 2
+
+    session = mocker.MagicMock()
+    session.open_table = {oplock_open.file_id: oplock_open}
+    connection.session_table[1] = session
+
+    connection.send = mocker.MagicMock()
+    connection.transport = mocker.MagicMock()
+    return connection, oplock_open
 
 
 @pytest.fixture
@@ -1185,7 +1207,7 @@ class TestConnection:
         "data, expected_log",
         [
             (_lease_break(), "with no remaining opens, nothing to acknowledge"),
-            (_oplock_break(), "Received oplock break"),
+            (_oplock_break(), "for unknown file id ffffffffffffffffffffffffffffffff, nothing to acknowledge"),
         ],
         ids=["lease", "oplock"],
     )
@@ -1252,6 +1274,69 @@ class TestConnection:
             | LeaseState.SMB2_LEASE_HANDLE_CACHING
             | LeaseState.SMB2_LEASE_WRITE_CACHING
         )
+
+    @pytest.mark.parametrize(
+        "current_level, new_level",
+        [
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+        ],
+        ids=["exclusive-ii", "exclusive-none", "batch-exclusive", "batch-ii", "batch-none"],
+    )
+    def test_message_worker_oplock_break_acknowledged(self, mocker, current_level, new_level):
+        connection, oplock_open = _connection_with_oplock_open(mocker, current_level)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _oplock_break(new_level=new_level)),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 1
+        ack = connection.send.call_args[0][0]
+        assert isinstance(ack, SMB2OplockBreakAcknowledgment)
+        assert ack["file_id"].get_value() == b"\xff" * 16
+        assert ack["oplock_level"].get_value() == new_level
+        assert connection.send.call_args[1] == {"sid": 1, "tid": 2}
+        connection.send.return_value.message.__setitem__.assert_called_once_with("reserved", 1)
+        assert oplock_open.oplock_level == new_level
+
+    def test_message_worker_oplock_break_level_ii_to_none(self, mocker):
+        connection, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _oplock_break()),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 0
+        assert oplock_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
+    @pytest.mark.parametrize(
+        "current_level, new_level",
+        [
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH),
+        ],
+        ids=["none-none", "ii-ii", "exclusive-batch"],
+    )
+    def test_message_worker_oplock_break_invalid_transition(self, mocker, caplog, current_level, new_level):
+        connection, oplock_open = _connection_with_oplock_open(mocker, current_level)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _oplock_break(new_level=new_level)),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.send.call_count == 0
+        assert oplock_open.oplock_level == current_level
+        assert "it is not a valid transition" in caplog.text
 
     def test_message_worker_lease_break_ack_failure(self, mocker, caplog):
         connection, _, _ = _connection_with_lease_open(mocker, b"\x11" * 16)

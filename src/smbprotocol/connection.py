@@ -37,8 +37,10 @@ from smbprotocol.header import (
 from smbprotocol.open import (
     LeaseBreakFlags,
     Open,
+    RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
+    SMB2OplockBreakAcknowledgment,
     SMB2OplockBreakNotification,
 )
 from smbprotocol.structure import (
@@ -56,6 +58,20 @@ from smbprotocol.structure import (
 from smbprotocol.transport import Tcp
 
 log = logging.getLogger(__name__)
+
+# The oplock breaks the client acknowledges, by current level and the new levels it can be broken to, [MS-SMB2]
+# 3.2.5.19.1. A break from level II to none is not acknowledged.
+_ACKNOWLEDGED_OPLOCK_BREAKS = {
+    RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE: (
+        RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+        RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
+    ),
+    RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH: (
+        RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE,
+        RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+        RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
+    ),
+}
 
 
 class SecurityMode:
@@ -1511,13 +1527,62 @@ class Connection:
         for session in list(self.session_table.values()):
             yield from list(session.open_table.values())
 
+    def _send_break_acknowledgment(self, ack, open):
+        """
+        Sends an oplock or lease break acknowledgment on the session and tree of the open it is for. Nothing waits for
+        the response so the request is marked like the keepalive echo to be dropped from the outstanding requests when
+        the response is received. This runs on the receive thread so the response cannot be processed before then.
+
+        :param ack: The SMB2OplockBreakAcknowledgment or SMB2LeaseBreakAcknowledgment to send.
+        :param open: The Open the acknowledgment is for.
+        """
+        tree = open.tree_connect
+        request = self.send(ack, sid=tree.session.session_id, tid=tree.tree_connect_id)
+        request.message["reserved"] = 1
+
     def _process_oplock_break(self, notification):
         """
-        Processes an Oplock Break Notification as per [MS-SMB2] 3.2.5.19.1.
+        Processes an Oplock Break Notification as per [MS-SMB2] 3.2.5.19.1. The library does not cache any data or
+        handles for an open so there is nothing to flush or close and the break is acknowledged with the level the
+        server requested.
 
         :param notification: The SMB2OplockBreakNotification received from the server.
         """
-        log.info("Received oplock break, acknowledging oplock breaks is not implemented yet")
+        file_id = notification["file_id"].get_value()
+        new_level = notification["oplock_level"].get_value()
+
+        open = next((open for open in self._iter_opens() if open.file_id == file_id), None)
+        if open is None:
+            log.info("Received oplock break for unknown file id %s, nothing to acknowledge", file_id.hex())
+            return
+
+        current_level = open.oplock_level
+
+        # A break from level II can only be to none so the server does not expect an acknowledgment.
+        if (
+            current_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II
+            and new_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+        ):
+            log.info("Received oplock break for %s from level II to none", file_id.hex())
+            open.oplock_level = new_level
+            return
+
+        if new_level not in _ACKNOWLEDGED_OPLOCK_BREAKS.get(current_level, ()):
+            log.warning(
+                "Ignoring oplock break for %s from level %d to %d, it is not a valid transition",
+                file_id.hex(),
+                current_level,
+                new_level,
+            )
+            return
+
+        log.info("Acknowledging oplock break for %s from level %d to %d", file_id.hex(), current_level, new_level)
+        open.oplock_level = new_level
+
+        ack = SMB2OplockBreakAcknowledgment()
+        ack["file_id"] = file_id
+        ack["oplock_level"] = new_level
+        self._send_break_acknowledgment(ack, open)
 
     def _process_lease_break(self, notification):
         """
@@ -1548,12 +1613,7 @@ class Connection:
         ack["lease_state"] = new_state
 
         # The notification has no SessionId or TreeId, the ack must be sent on those of an open with the lease.
-        tree = lease_opens[0].tree_connect
-        request = self.send(ack, sid=tree.session.session_id, tid=tree.tree_connect_id)
-
-        # Nothing waits for the response, mark it like the keepalive echo so it is dropped from the outstanding
-        # requests when received. This runs on the receive thread so the response cannot be processed before then.
-        request.message["reserved"] = 1
+        self._send_break_acknowledgment(ack, lease_opens[0])
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]
