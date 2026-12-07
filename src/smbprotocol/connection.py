@@ -34,7 +34,11 @@ from smbprotocol.header import (
     SMB2HeaderRequest,
     SMB2HeaderResponse,
 )
-from smbprotocol.open import Open
+from smbprotocol.open import (
+    Open,
+    SMB2LeaseBreakNotification,
+    SMB2OplockBreakNotification,
+)
 from smbprotocol.structure import (
     BytesField,
     DateTimeField,
@@ -1393,6 +1397,15 @@ class Connection:
                     header.unpack(b_header)
 
                     message_id = header["message_id"].get_value()
+                    if message_id == 0xFFFFFFFFFFFFFFFF:
+                        # Sent by the server on its own, like an oplock or lease break, so there is no request to
+                        # match against. A failure here must not kill the worker and with it the connection.
+                        try:
+                            self._process_unsolicited(header)
+                        except Exception:
+                            log.exception("Failed to process unsolicited message from the server")
+                        continue
+
                     request = self.outstanding_requests[message_id]
 
                     # For SMB2 SESSION_SETUP, the client MUST retrieve SessionId
@@ -1451,6 +1464,40 @@ class Connection:
             # Make sure we fire all the request events to ensure the main thread isn't waiting on a receive.
             for request in self.outstanding_requests.values():
                 request.response_event.set()
+
+    def _process_unsolicited(self, header):
+        """
+        Processes a message the server sent without a matching request, identified by the MessageId
+        0xFFFFFFFFFFFFFFFF. As per [MS-SMB2] 3.2.5.1.2, only SMB2 OPLOCK_BREAK notifications are processed and any
+        other message is discarded.
+
+        :param header: The SMB2HeaderResponse of the unsolicited message.
+        """
+        # No request consumed a credit for this message so only what the server explicitly granted is added.
+        credit_response = header["credit_response"].get_value()
+        if credit_response > 0:
+            with self.sequence_lock:
+                self.sequence_window["high"] += credit_response
+
+        command = header["command"].get_value()
+        if command != Commands.SMB2_OPLOCK_BREAK:
+            log.warning("Discarding unsolicited message from the server with command %s", header["command"])
+            return
+
+        # The StructureSize differentiates an oplock from a lease break notification, [MS-SMB2] 3.2.5.19.
+        b_data = header["data"].get_value()
+        structure_size = struct.unpack("<H", b_data[:2])[0]
+        if structure_size == 44:
+            notification = SMB2LeaseBreakNotification()
+        elif structure_size == 24:
+            notification = SMB2OplockBreakNotification()
+        else:
+            log.warning("Discarding SMB2 OPLOCK_BREAK notification with unknown structure size %d", structure_size)
+            return
+
+        notification.unpack(b_data)
+        log.info("Received %s, acknowledging breaks is not supported", type(notification).__name__)
+        log.debug("%s", notification)
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]

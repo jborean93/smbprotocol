@@ -36,10 +36,44 @@ from smbprotocol.exceptions import (
     SMBException,
     StoppedOnSymlink,
 )
-from smbprotocol.header import Smb2Flags, SMB2HeaderResponse
+from smbprotocol.header import (
+    Commands,
+    Smb2Flags,
+    SMB2HeaderRequest,
+    SMB2HeaderResponse,
+)
 from smbprotocol.ioctl import SMB2IOCTLRequest
+from smbprotocol.open import (
+    LeaseBreakFlags,
+    SMB2LeaseBreakNotification,
+    SMB2OplockBreakNotification,
+)
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
+
+
+def _unsolicited_message(command, data, credit_response=0):
+    """Builds a message as the server sends it outside of a request, e.g. an oplock or lease break."""
+    header = SMB2HeaderResponse()
+    header["command"] = command
+    header["credit_response"] = credit_response
+    header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SERVER_TO_REDIR)
+    header["message_id"] = 0xFFFFFFFFFFFFFFFF
+    header["data"] = data
+    return header.pack()
+
+
+def _lease_break():
+    notification = SMB2LeaseBreakNotification()
+    notification["flags"].set_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED)
+    notification["lease_key"] = b"\x11" * 16
+    return notification.pack()
+
+
+def _oplock_break():
+    notification = SMB2OplockBreakNotification()
+    notification["file_id"] = b"\xff" * 16
+    return notification.pack()
 
 
 @pytest.fixture
@@ -1114,6 +1148,110 @@ class TestConnection:
         assert mock_disconnect.call_count == 1
         with pytest.raises(SMBConnectionClosed):
             connection.receive(None)
+
+    @pytest.mark.parametrize(
+        "data, notification",
+        [(_lease_break(), SMB2LeaseBreakNotification), (_oplock_break(), SMB2OplockBreakNotification)],
+        ids=["lease", "oplock"],
+    )
+    def test_message_worker_break_notification(self, mocker, caplog, data, notification):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (_unsolicited_message(Commands.SMB2_OPLOCK_BREAK, data), b"")
+
+        with caplog.at_level("INFO", logger="smbprotocol.connection"):
+            connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert mock_transport.close.call_count == 0
+        assert connection.sequence_window == {"low": 0, "high": 1}
+        assert f"Received {notification.__name__}" in caplog.text
+
+    def test_message_worker_break_notification_credits(self, mocker):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _oplock_break(), credit_response=5),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.sequence_window == {"low": 0, "high": 6}
+
+    def test_message_worker_break_notification_then_response(self, mocker):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+
+        request_header = SMB2HeaderRequest()
+        request_header["command"] = Commands.SMB2_ECHO
+        request_header["message_id"] = 1
+        request = Request(request_header, SMB2Echo, connection)
+        connection.outstanding_requests[1] = request
+
+        response_header = SMB2HeaderResponse()
+        response_header["command"] = Commands.SMB2_ECHO
+        response_header["message_id"] = 1
+        response_header["credit_response"] = 1
+        response_header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SERVER_TO_REDIR)
+        response_header["data"] = SMB2Echo().pack()
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break()),
+            response_header.pack(),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert request.response_event.is_set()
+        assert request.response["message_id"].get_value() == 1
+
+    def test_message_worker_unsolicited_unknown_command(self, mocker, caplog):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (_unsolicited_message(Commands.SMB2_ECHO, SMB2Echo().pack()), b"")
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert "Discarding unsolicited message from the server with command" in caplog.text
+
+    def test_message_worker_break_notification_unknown_size(self, mocker, caplog):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, b"\x04\x00\x00\x00"),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert "unknown structure size 4" in caplog.text
+
+    def test_message_worker_unsolicited_failure(self, mocker, caplog):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        connection._process_unsolicited = mocker.MagicMock(side_effect=Exception("test"))
+
+        mock_transport = mocker.MagicMock()
+        connection.transport = mock_transport
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _oplock_break()),
+            b"",
+        )
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert mock_transport.close.call_count == 0
+        assert "Failed to process unsolicited message from the server" in caplog.text
 
     def test_receive_from_worker_thread_raises(self, mocker):
         # receive() on the worker thread would wait for an event only the worker can set.
