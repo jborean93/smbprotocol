@@ -5,7 +5,12 @@ import logging
 from collections import OrderedDict
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
-from smbprotocol.create_contexts import LeaseState, SMB2CreateContextRequest
+from smbprotocol.create_contexts import (
+    LeaseState,
+    SMB2CreateContextRequest,
+    SMB2CreateResponseLease,
+    SMB2CreateResponseLeaseV2,
+)
 from smbprotocol.exceptions import FileClosed, SMBException, SMBUnsupportedFeature
 from smbprotocol.file_info import (  # While this shouldn't ever be removed, we need to keep this imported so we stay backwards compat. These were; originally defined here.
     FileAttributes,
@@ -1289,6 +1294,8 @@ class Open:
         self.tree_connect = tree
         self.connection = tree.session.connection
         self.oplock_level = None
+        self.lease_key = None
+        self.lease_state = None
         self.durable = None
         self.file_name = name
         self.resilient_handle = None
@@ -1448,6 +1455,16 @@ class Open:
             create_contexts_response = []
             for context in create_response["buffer"].get_value():
                 create_contexts_response.append(context.get_context_data())
+
+        # Lease breaks only identify the lease by its key so it is needed to find this open again, [MS-SMB2] 3.2.5.19.2.
+        self.lease_key = None
+        self.lease_state = None
+        if self.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE:
+            for context in create_contexts_response or []:
+                if isinstance(context, (SMB2CreateResponseLease, SMB2CreateResponseLeaseV2)):
+                    self.lease_key = context["lease_key"].get_value()
+                    self.lease_state = context["lease_state"].get_value()
+                    break
 
         return create_contexts_response
 

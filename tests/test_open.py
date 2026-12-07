@@ -1882,6 +1882,9 @@ class TestOpen:
                 assert isinstance(out_cont[0], SMB2CreateResponseLease)
             else:
                 assert isinstance(out_cont[0], SMB2CreateResponseLeaseV2)
+
+            assert open.lease_key == lease_request["lease_key"].get_value()
+            assert open.lease_state == LeaseState.SMB2_LEASE_READ_CACHING
         finally:
             connection.disconnect(True)
 
@@ -2852,3 +2855,59 @@ class TestOpen:
         Open._close_response(closing_open, mocker.MagicMock())
 
         assert not closing_open._connected
+
+    @pytest.mark.parametrize("lease_version", ["v1", "v2"])
+    def test_create_response_records_lease(self, mocker, lease_version):
+        lease_response = SMB2CreateResponseLease() if lease_version == "v1" else SMB2CreateResponseLeaseV2()
+        lease_response["lease_key"] = b"\x11" * 16
+        lease_response["lease_state"] = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        if lease_version == "v2":
+            lease_response["parent_lease_key"] = b"\x00" * 16
+
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE, [lease_response])
+        open._create_response(mocker.MagicMock())
+
+        assert open.lease_key == b"\x11" * 16
+        assert open.lease_state == LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+
+    def test_create_response_no_lease(self, mocker):
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
+        open._create_response(mocker.MagicMock())
+
+        assert open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
+        assert open.lease_key is None
+        assert open.lease_state is None
+
+    def test_create_response_clears_previous_lease(self, mocker):
+        open = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, [])
+        open.lease_key = b"\x11" * 16
+        open.lease_state = LeaseState.SMB2_LEASE_READ_CACHING
+        open._create_response(mocker.MagicMock())
+
+        assert open.lease_key is None
+        assert open.lease_state is None
+
+
+def _open_with_create_response(mocker, oplock_level, contexts):
+    """Returns an Open whose connection answers the next receive with a CREATE response with these values."""
+    create_response = SMB2CreateResponse()
+    create_response["oplock_level"] = oplock_level
+    create_response["create_action"] = CreateAction.FILE_OPENED
+    create_response["creation_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["last_access_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["last_write_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["change_time"] = datetime.fromtimestamp(0, timezone.utc)
+    create_response["file_id"] = b"\xff" * 16
+
+    buffer = []
+    for context in contexts:
+        create_context = SMB2CreateContextRequest()
+        create_context["buffer_name"] = CreateContextName.SMB2_CREATE_REQUEST_LEASE
+        create_context["buffer_data"] = context
+        buffer.append(create_context)
+    create_response["buffer"] = buffer
+
+    tree = mocker.MagicMock()
+    tree.session.open_table = {}
+    tree.session.connection.receive.return_value = {"data": mocker.MagicMock(get_value=lambda: create_response.pack())}
+    return Open(tree, "file.txt")
