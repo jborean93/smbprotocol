@@ -67,6 +67,30 @@ def _unsolicited_message(command, data, credit_response=0):
     return header.pack()
 
 
+def _response_header(command, message_id, status=NtStatus.STATUS_SUCCESS):
+    """Builds the header of a response from the server to the request with the message id."""
+    header = SMB2HeaderResponse()
+    header["command"] = command
+    header["status"] = status
+    header["credit_response"] = 1
+    header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SERVER_TO_REDIR)
+    if status == NtStatus.STATUS_PENDING:
+        header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_ASYNC_COMMAND)
+    header["message_id"] = message_id
+    return header
+
+
+def _request_with_callback(mocker, connection, message_id):
+    """Adds an outstanding request with an on_response callback to the connection."""
+    request_header = SMB2HeaderRequest()
+    request_header["command"] = Commands.SMB2_OPLOCK_BREAK
+    request_header["message_id"] = message_id
+    request = Request(request_header, SMB2LeaseBreakAcknowledgment, connection)
+    request.on_response = mocker.MagicMock()
+    connection.outstanding_requests[message_id] = request
+    return request
+
+
 def _lease_break(ack_required=True, new_state=LeaseState.SMB2_LEASE_NONE):
     notification = SMB2LeaseBreakNotification()
     if ack_required:
@@ -1242,7 +1266,7 @@ class TestConnection:
         assert ack["lease_key"].get_value() == b"\x11" * 16
         assert ack["lease_state"].get_value() == new_state
         assert connection.send.call_args[1] == {"sid": 1, "tid": 2}
-        connection.send.return_value.message.__setitem__.assert_called_once_with("reserved", 1)
+        assert callable(connection.send.return_value.on_response)
 
         assert lease_open.lease_state == new_state
         assert other_open.lease_state is None
@@ -1301,7 +1325,7 @@ class TestConnection:
         assert ack["file_id"].get_value() == b"\xff" * 16
         assert ack["oplock_level"].get_value() == new_level
         assert connection.send.call_args[1] == {"sid": 1, "tid": 2}
-        connection.send.return_value.message.__setitem__.assert_called_once_with("reserved", 1)
+        assert callable(connection.send.return_value.on_response)
         assert oplock_open.oplock_level == new_level
 
     def test_message_worker_oplock_break_level_ii_to_none(self, mocker):
@@ -1337,6 +1361,110 @@ class TestConnection:
         assert connection.send.call_count == 0
         assert oplock_open.oplock_level == current_level
         assert "it is not a valid transition" in caplog.text
+
+    def test_message_worker_response_callback(self, mocker):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        request = _request_with_callback(mocker, connection, 1)
+
+        connection.transport = mocker.MagicMock()
+        connection.transport.recv.side_effect = (_response_header(Commands.SMB2_OPLOCK_BREAK, 1).pack(), b"")
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert request.on_response.call_count == 1
+        assert request.on_response.call_args[0][0]["message_id"].get_value() == 1
+        assert 1 not in connection.outstanding_requests
+
+    def test_message_worker_response_callback_after_pending(self, mocker):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        request = _request_with_callback(mocker, connection, 1)
+        after_interim = {}
+
+        def responses():
+            yield _response_header(Commands.SMB2_OPLOCK_BREAK, 1, status=NtStatus.STATUS_PENDING).pack()
+            # The worker asks for the next message once it processed the interim response.
+            after_interim["callback_calls"] = request.on_response.call_count
+            after_interim["outstanding"] = 1 in connection.outstanding_requests
+            yield _response_header(Commands.SMB2_OPLOCK_BREAK, 1).pack()
+            yield b""
+
+        connection.transport = mocker.MagicMock()
+        connection.transport.recv.side_effect = responses()
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert after_interim == {"callback_calls": 0, "outstanding": True}
+        assert request.on_response.call_count == 1
+        assert request.on_response.call_args[0][0]["status"].get_value() == NtStatus.STATUS_SUCCESS
+        assert 1 not in connection.outstanding_requests
+
+    def test_message_worker_response_callback_failure(self, mocker, caplog):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        request = _request_with_callback(mocker, connection, 1)
+        request.on_response.side_effect = Exception("test")
+
+        connection.transport = mocker.MagicMock()
+        connection.transport.recv.side_effect = (_response_header(Commands.SMB2_OPLOCK_BREAK, 1).pack(), b"")
+        connection._process_message_thread()
+
+        assert connection._t_exc is None
+        assert connection.transport.close.call_count == 0
+        assert 1 not in connection.outstanding_requests
+        assert "Failed to process the response for message id 1" in caplog.text
+
+    @pytest.mark.parametrize(
+        "status, expected_state, expected_level",
+        [
+            (
+                NtStatus.STATUS_SUCCESS,
+                LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING,
+                "unchanged",
+            ),
+            (NtStatus.STATUS_FILE_CLOSED, LeaseState.SMB2_LEASE_NONE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+        ],
+        ids=["success", "failure"],
+    )
+    def test_message_worker_lease_break_ack_response(self, mocker, status, expected_state, expected_level):
+        connection, lease_open, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        lease_open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE
+        new_state = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break(new_state=new_state)),
+            b"",
+        )
+        connection._process_message_thread()
+
+        on_response = connection.send.return_value.on_response
+        on_response(_response_header(Commands.SMB2_OPLOCK_BREAK, 1, status=status))
+
+        assert lease_open.lease_state == expected_state
+        if expected_level == "unchanged":
+            assert lease_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE
+        else:
+            assert lease_open.oplock_level == expected_level
+
+    @pytest.mark.parametrize(
+        "status, expected_level",
+        [
+            (NtStatus.STATUS_SUCCESS, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (NtStatus.STATUS_FILE_CLOSED, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+        ],
+        ids=["success", "failure"],
+    )
+    def test_message_worker_oplock_break_ack_response(self, mocker, status, expected_level):
+        connection, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
+        connection.transport.recv.side_effect = (
+            _unsolicited_message(
+                Commands.SMB2_OPLOCK_BREAK, _oplock_break(new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II)
+            ),
+            b"",
+        )
+        connection._process_message_thread()
+
+        on_response = connection.send.return_value.on_response
+        on_response(_response_header(Commands.SMB2_OPLOCK_BREAK, 1, status=status))
+
+        assert oplock_open.oplock_level == expected_level
 
     def test_message_worker_lease_break_ack_failure(self, mocker, caplog):
         connection, _, _ = _connection_with_lease_open(mocker, b"\x11" * 16)

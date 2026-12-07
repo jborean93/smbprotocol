@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers import aead, algorithms
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
 from smbprotocol._text import to_text
+from smbprotocol.create_contexts import LeaseState
 from smbprotocol.exceptions import (
     SMB2SymbolicLinkErrorResponse,
     SMBConnectionClosed,
@@ -1468,6 +1469,13 @@ class Connection:
                         # request queue.
                         if request.message["reserved"].get_value() == 1:
                             self.outstanding_requests.pop(message_id, None)
+
+                    if request.on_response is not None and status != NtStatus.STATUS_PENDING:
+                        self.outstanding_requests.pop(message_id, None)
+                        try:
+                            request.on_response(header)
+                        except Exception:
+                            log.exception("Failed to process the response for message id %d", message_id)
         except Exception as exc:
             log.exception("SMB receive worker died (outstanding=%d)", len(self.outstanding_requests))
 
@@ -1527,18 +1535,26 @@ class Connection:
         for session in list(self.session_table.values()):
             yield from list(session.open_table.values())
 
-    def _send_break_acknowledgment(self, ack, open):
+    def _send_break_acknowledgment(self, ack, open, on_failure):
         """
-        Sends an oplock or lease break acknowledgment on the session and tree of the open it is for. Nothing waits for
-        the response so the request is marked like the keepalive echo to be dropped from the outstanding requests when
-        the response is received. This runs on the receive thread so the response cannot be processed before then.
+        Sends an oplock or lease break acknowledgment on the session and tree of the open it is for. Nothing calls
+        receive() for it, the response is handled on the receive thread instead. This also runs on the receive thread
+        so the response cannot be processed before the handler is set.
 
         :param ack: The SMB2OplockBreakAcknowledgment or SMB2LeaseBreakAcknowledgment to send.
         :param open: The Open the acknowledgment is for.
+        :param on_failure: Called without arguments if the server fails the acknowledgment.
         """
+
+        def on_response(header):
+            status = header["status"].get_value()
+            if status != NtStatus.STATUS_SUCCESS:
+                log.warning("Server failed the %s with status 0x%08x", type(ack).__name__, status)
+                on_failure()
+
         tree = open.tree_connect
         request = self.send(ack, sid=tree.session.session_id, tid=tree.tree_connect_id)
-        request.message["reserved"] = 1
+        request.on_response = on_response
 
     def _process_oplock_break(self, notification):
         """
@@ -1582,7 +1598,12 @@ class Connection:
         ack = SMB2OplockBreakAcknowledgment()
         ack["file_id"] = file_id
         ack["oplock_level"] = new_level
-        self._send_break_acknowledgment(ack, open)
+
+        def on_failure():
+            # [MS-SMB2] 3.2.5.19.3
+            open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
+        self._send_break_acknowledgment(ack, open, on_failure)
 
     def _process_lease_break(self, notification):
         """
@@ -1612,8 +1633,15 @@ class Connection:
         ack["lease_key"] = lease_key
         ack["lease_state"] = new_state
 
+        def on_failure():
+            # [MS-SMB2] 3.2.5.19.4
+            for lease_open in self._iter_opens():
+                if lease_open.lease_key == lease_key:
+                    lease_open.lease_state = LeaseState.SMB2_LEASE_NONE
+                    lease_open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
         # The notification has no SessionId or TreeId, the ack must be sent on those of an open with the lease.
-        self._send_break_acknowledgment(ack, lease_opens[0])
+        self._send_break_acknowledgment(ack, lease_opens[0], on_failure)
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]
@@ -1902,6 +1930,10 @@ class Request:
 
         # Cannot rely on the message values as it could be a related compound msg which does not set these values.
         self.session_id = session_id
+
+        # Set for requests nothing calls receive() for, like an oplock or lease break acknowledgment. The receive
+        # thread calls it with the final response header and drops the request from the outstanding requests.
+        self.on_response = None
 
         self._connection = connection
         self._message_type = message_type  # Used to rehydrate the message data in case it's needed again.
