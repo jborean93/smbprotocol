@@ -66,7 +66,10 @@ def copy_from_to(src_filename, dst_filename):
     actual = smbclient_stat(dst_filename)
     assert actual.st_atime != src_stat.st_atime
     assert actual.st_mtime != src_stat.st_mtime
-    assert actual.st_ctime != src_stat.st_ctime
+    # A local st_ctime on POSIX is the inode change time, not the creation time SMB reports, so only
+    # compare it when both sides mean creation time.
+    if is_remote_path(src_filename) or os.name == "nt":
+        assert actual.st_ctime != src_stat.st_ctime
     if hasattr(src_stat, "st_chgtime") and hasattr(actual, "st_chgtime"):
         assert actual.st_chgtime != src_stat.st_chgtime
         assert (
@@ -110,6 +113,10 @@ def test_copy_from_local(smb_share, tmp_path):
         )
         ctypes.windll.kernel32.SetFileTime(handle, ref_time, ref_time, ref_time)
         ctypes.windll.kernel32.CloseHandle(handle)
+    else:
+        # A server on the same host can stamp the copy within the same clock tick as the source, set the
+        # source times to the EPOCH so they always differ.
+        os.utime(src_filename, ns=(0, 0))
 
     dst_filename = f"{smb_share}\\target.txt"
 
