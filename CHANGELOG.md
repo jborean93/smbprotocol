@@ -8,6 +8,8 @@
   * `smbclient` functions raise `SMBOSError` with `errno.ELOOP` for these, like the builtin `os` functions, and `smbclient.path.exists` and `lexists` return `False`
 * Fix requests being left in `Connection.outstanding_requests` when a symlink cannot be followed, for example when it points to a local path or another share
 * Fix `smbclient.makedirs` looping forever when the share does not exist and the server reports it as `STATUS_NOT_FOUND` - https://github.com/jborean93/smbprotocol/issues/372
+* Fix `encrypt=True` being ignored by `smbclient` functions when the session for the server was already registered without encryption, the existing session now has encryption enabled
+  * A `ValueError` is now raised if encryption cannot be enabled on the existing session, for example the dialect or server does not support encryption or the session is a guest or anonymous one, previously the data was silently sent unencrypted
 
 ## 1.17.0 - 2026-07-07
 
