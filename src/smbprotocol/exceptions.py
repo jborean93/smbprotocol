@@ -441,6 +441,11 @@ class DeletePending(SMBResponseException):
     _STATUS_CODE = NtStatus.STATUS_DELETE_PENDING
 
 
+class NoLogonServers(SMBResponseException):
+    _BASE_MESSAGE = "There are currently no logon servers available to service the logon request."
+    _STATUS_CODE = NtStatus.STATUS_NO_LOGON_SERVERS
+
+
 class PrivilegeNotHeld(SMBResponseException):
     _BASE_MESSAGE = "A required privilege is not held by the client."
     _STATUS_CODE = NtStatus.STATUS_PRIVILEGE_NOT_HELD
