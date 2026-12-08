@@ -1888,6 +1888,91 @@ class TestOpen:
         finally:
             connection.disconnect(True)
 
+    @pytest.mark.parametrize("lease_version", ["v1", "v2"])
+    @pytest.mark.parametrize("encrypted", [False, True], ids=["share", "share-encrypted"])
+    def test_lease_break_by_other_client(self, smb_real, encrypted, lease_version):
+        connection_a, tree_a = _connect_tree(smb_real, encrypted)
+        connection_b, tree_b = _connect_tree(smb_real, encrypted)
+        try:
+            if lease_version == "v1":
+                lease_request = SMB2CreateRequestLease()
+            else:
+                lease_request = SMB2CreateRequestLeaseV2()
+                lease_request["parent_lease_key"] = b"\x00" * 16
+                lease_request["epoch"] = b"\x00\x00"
+                
+            lease_request["lease_key"] = os.urandom(16)
+            lease_request["lease_state"] = (
+                LeaseState.SMB2_LEASE_READ_CACHING
+                | LeaseState.SMB2_LEASE_HANDLE_CACHING
+                | LeaseState.SMB2_LEASE_WRITE_CACHING
+            )
+
+            open_a = Open(tree_a, "file-lease-break.txt")
+            _create_shared(
+                open_a,
+                CreateDisposition.FILE_OVERWRITE_IF,
+                RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE,
+                create_contexts=[lease_request],
+            )
+            open_a.write(b"data", 0)
+            assert open_a.lease_state & LeaseState.SMB2_LEASE_WRITE_CACHING
+
+            # The server breaks the write caching of A's lease and only completes B's open once A acknowledged it.
+            start = time.monotonic()
+            open_b = Open(tree_b, "file-lease-break.txt")
+            _create_shared(open_b, CreateDisposition.FILE_OPEN, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE)
+            assert time.monotonic() - start < _BREAK_ACK_MAX_WAIT
+            assert not open_a.lease_state & LeaseState.SMB2_LEASE_WRITE_CACHING
+
+            # The write breaks the read caching, the server queues that before answering A's read below.
+            open_b.write(b"x", 0)
+            assert open_a.read(0, 4) == b"xata"
+            assert open_a.lease_state == LeaseState.SMB2_LEASE_NONE
+
+            assert connection_a._t_exc is None
+            _assert_acknowledgments_completed(connection_a)
+
+            open_b.close()
+            open_a.close()
+        finally:
+            connection_b.disconnect(True)
+            connection_a.disconnect(True)
+
+    @pytest.mark.parametrize("encrypted", [False, True], ids=["share", "share-encrypted"])
+    def test_oplock_break_by_other_client(self, smb_real, encrypted):
+        connection_a, tree_a = _connect_tree(smb_real, encrypted)
+        connection_b, tree_b = _connect_tree(smb_real, encrypted)
+        try:
+            open_a = Open(tree_a, "file-oplock-break.txt")
+            _create_shared(open_a, CreateDisposition.FILE_OVERWRITE_IF, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
+            open_a.write(b"data", 0)
+            assert open_a.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
+
+            # The server breaks A's batch oplock and only completes B's open once A acknowledged it.
+            start = time.monotonic()
+            open_b = Open(tree_b, "file-oplock-break.txt")
+            _create_shared(open_b, CreateDisposition.FILE_OPEN, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE)
+            assert time.monotonic() - start < _BREAK_ACK_MAX_WAIT
+            assert open_a.oplock_level in (
+                RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+                RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
+            )
+
+            # Writing breaks a level II oplock to none, the server queues that before answering A's read below.
+            open_b.write(b"x", 0)
+            assert open_a.read(0, 4) == b"xata"
+            assert open_a.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
+            assert connection_a._t_exc is None
+            _assert_acknowledgments_completed(connection_a)
+
+            open_b.close()
+            open_a.close()
+        finally:
+            connection_b.disconnect(True)
+            connection_a.disconnect(True)
+
     def test_create_read_write_from_file(self, smb_real):
         connection = Connection(uuid.uuid4(), smb_real[2], smb_real[3])
         connection.connect()
@@ -2911,3 +2996,49 @@ def _open_with_create_response(mocker, oplock_level, contexts):
     tree.session.open_table = {}
     tree.session.connection.receive.return_value = {"data": mocker.MagicMock(get_value=lambda: create_response.pack())}
     return Open(tree, "file.txt")
+
+
+# The longest a client's open or write may take when it breaks another client's oplock or lease. If the break isn't
+# acknowledged the server waits for its break timeout instead, 35 seconds against Samba 4.17.
+_BREAK_ACK_MAX_WAIT = 10
+
+
+def _assert_acknowledgments_completed(connection):
+    """
+    Waits for the responses to the break acknowledgments the connection sent and checks they were dropped from the
+    outstanding requests. A break the other client's write caused does not hold up the write so the response to its
+    acknowledgment can still be in flight when the test gets here.
+    """
+    end = time.monotonic() + 5
+    while connection.outstanding_requests and time.monotonic() < end:
+        time.sleep(0.1)
+    assert not connection.outstanding_requests
+
+
+def _connect_tree(smb_real, encrypted):
+    """
+    Returns a new (connection, tree) to the test share, acting as a separate client to the server. smb_real is the
+    fixture tuple of (username, password, server, port, share, encrypted share) from the SMB_* environment variables.
+    """
+    username, password, server, port, share, encrypted_share = smb_real
+    connection = Connection(uuid.uuid4(), server, port)
+    connection.connect()
+    session = Session(connection, username, password)
+    session.connect()
+    tree = TreeConnect(session, encrypted_share if encrypted else share)
+    tree.connect()
+    return connection, tree
+
+
+def _create_shared(open, create_disposition, oplock_level, create_contexts=None):
+    """Opens the file for read and write while letting other clients open it too."""
+    open.create(
+        ImpersonationLevel.Impersonation,
+        FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
+        FileAttributes.FILE_ATTRIBUTE_NORMAL,
+        ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE | ShareAccess.FILE_SHARE_DELETE,
+        create_disposition,
+        CreateOptions.FILE_NON_DIRECTORY_FILE,
+        create_contexts=create_contexts,
+        oplock_level=oplock_level,
+    )
