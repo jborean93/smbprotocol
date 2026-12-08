@@ -12,6 +12,10 @@
   * A `ValueError` is now raised if encryption cannot be enabled on the existing session, for example the dialect or server does not support encryption or the session is a guest or anonymous one, previously the data was silently sent unencrypted
 * Only cache a DFS referral in `smbclient` when the DFS path in the response is a prefix of the path that was requested
   * A server could previously return a referral for a path it was not asked about, including one for another server, which redirected later requests for that path to a target of its choosing
+* Reject file names returned by the server in a directory listing that are empty or contain `\`, `/`, `:`, or a null character
+  * A server could previously return a name like `../../file` or an absolute path which `smbclient.shutil.copytree` would write to outside of the local destination directory, the names were also returned as is by `smbclient.listdir`, `smbclient.scandir`, and `smbclient.walk`
+  * The listing now fails with an `SMBOSError` with `errno.EINVAL` that contains the name when one is encountered
+  * Windows servers could not return such names, Samba servers could have `\` or `:` if `mangled names = no` but attempting to perform an operation on these names would then fail
 
 ## 1.17.0 - 2026-07-07
 

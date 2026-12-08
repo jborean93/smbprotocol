@@ -47,12 +47,14 @@ class SMBOSError(OSError, SMBException):
     smbprotocol raises into an error that is compatible with OSError.
     """
 
-    def __init__(self, ntstatus, filename, filename2=None, *, error_code=None):
+    def __init__(self, ntstatus, filename, filename2=None, *, error_code=None, error_msg=None):
         """
         :param ntstatus: The NtStatus returned by the server.
         :param filename: The path the error relates to.
         :param filename2: An optional second path the error relates to.
         :param error_code: Set the errno instead of deriving it from ntstatus, for errors detected by the client.
+        :param error_msg: Set the error message instead of deriving it from the errno, for errors detected by the
+            client.
         """
         self.ntstatus = ntstatus
         self.filename2 = os.fspath(filename2) if filename2 else None
@@ -84,6 +86,9 @@ class SMBOSError(OSError, SMBException):
 
         if not isinstance(error_details, tuple):
             error_details = (error_details, os.strerror(error_details))
+
+        if error_msg is not None:
+            error_details = (error_details[0], error_msg)
 
         super().__init__(error_details[0], error_details[1], os.fspath(filename))
 
