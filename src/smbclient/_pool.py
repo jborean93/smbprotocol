@@ -136,9 +136,25 @@ class ClientConfig(metaclass=_ConfigSingleton):
 
             self._domain_cache.append(DomainEntry(domain_referral))
 
-    def cache_referral(self, referral):
-        if referral["number_of_referrals"].get_value() > 0:
-            self._referral_cache.append(ReferralEntry(referral))
+    def cache_referral(self, referral: DFSReferralResponse, path_components: list[str]) -> None:
+        referral_entries = referral["referral_entries"].get_value()
+        if referral["number_of_referrals"].get_value() == 0 or not referral_entries:
+            return
+
+        # The DFS path is set by the server that sent the response, it must be a prefix of the path that was requested
+        # otherwise the server could redirect any path, including ones for other servers, to a target of its choosing.
+        # Each entry is checked as the path used by the cached entry changes with the target hint.
+        for entry in referral_entries:
+            dfs_path = entry.dfs_path
+            if not dfs_path or not _is_path_prefix([p for p in dfs_path.split("\\") if p], path_components):
+                log.warning(
+                    "Ignoring DFS referral for '%s' as the server returned the unrelated DFS path '%s'",
+                    "\\" + "\\".join(path_components),
+                    dfs_path,
+                )
+                return
+
+        self._referral_cache.append(ReferralEntry(referral))
 
     def lookup_domain(self, domain_name: str) -> DomainEntry | None:
         # TODO: Check domain referral expiry and resend request if expired
@@ -153,12 +169,7 @@ class ClientConfig(metaclass=_ConfigSingleton):
         self._clear_expired_cache()
         hits = []
         for referral in self._referral_cache:
-            referral_path_components = [p for p in referral.dfs_path.split("\\") if p]
-            for idx, referral_component in enumerate(referral_path_components):
-                if idx >= len(path_components) or referral_component != path_components[idx]:
-                    break
-
-            else:
+            if _is_path_prefix([p for p in referral.dfs_path.split("\\") if p], path_components):
                 hits.append(referral)
 
         if hits:
@@ -185,6 +196,12 @@ class ClientConfig(metaclass=_ConfigSingleton):
 
     def _clear_expired_cache(self) -> None:
         self._referral_cache = [refferal for refferal in self._referral_cache if not refferal.is_expired]
+
+
+def _is_path_prefix(prefix_components: list[str], path_components: list[str]) -> bool:
+    """Checks if the prefix components are a complete, and non-empty, prefix of the path components."""
+    prefix_len = len(prefix_components)
+    return 0 < prefix_len <= len(path_components) and prefix_components == path_components[:prefix_len]
 
 
 def dfs_request(tree: TreeConnect, path: str) -> DFSReferralResponse:
@@ -303,7 +320,7 @@ def get_smb_tree(
             # Use the dc hint as the source for the root referral request
             ipc_tree = get_smb_tree(rf"\{domain_referral.dc_hint}\IPC$", **get_kwargs)[0]
             referral_response = dfs_request(ipc_tree, rf"\{path_split[0]}\{path_split[1]}")
-            client_config.cache_referral(referral_response)
+            client_config.cache_referral(referral_response, path_split[:2])
             referral = client_config.lookup_referral(path_split)
             if not referral:
                 raise ObjectPathNotFound()
@@ -358,7 +375,7 @@ def get_smb_tree(
                 # https://github.com/jborean93/smbprotocol/issues/196
                 raise err
 
-            client_config.cache_referral(referral)
+            client_config.cache_referral(referral, path_split[:2])
 
             # Sometimes a DFS referral may return 0 referrals, this needs to be checked here to avoid repeats.
             if not client_config.lookup_referral(path_split):

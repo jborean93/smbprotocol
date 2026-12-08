@@ -141,9 +141,10 @@ def _resolve_dfs(raw_io):
     client_config = ClientConfig()
     raw_path = raw_io.name
 
+    raw_path_components = [p for p in raw_path.split("\\") if p]
     referral = dfs_request(raw_io.fd.tree_connect, raw_path[1:])
-    client_config.cache_referral(referral)
-    info = client_config.lookup_referral([p for p in raw_path.split("\\") if p])
+    client_config.cache_referral(referral, raw_path_components)
+    info = client_config.lookup_referral(raw_path_components)
     if not info:
         raise ObjectPathNotFound()
 

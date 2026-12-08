@@ -348,6 +348,7 @@ class DFSReferralEntryV1(Structure):
                 ("share_name", TextField(null_terminated=True)),
             ]
         )
+        self.dfs_path = None  # Not used but included for consistency with other referral entry versions
         super().__init__()
 
     @property
