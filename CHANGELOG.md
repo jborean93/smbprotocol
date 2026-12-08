@@ -10,6 +10,8 @@
 * Fix `smbclient.makedirs` looping forever when the share does not exist and the server reports it as `STATUS_NOT_FOUND` - https://github.com/jborean93/smbprotocol/issues/372
 * Fix `encrypt=True` being ignored by `smbclient` functions when the session for the server was already registered without encryption, the existing session now has encryption enabled
   * A `ValueError` is now raised if encryption cannot be enabled on the existing session, for example the dialect or server does not support encryption or the session is a guest or anonymous one, previously the data was silently sent unencrypted
+* Only cache a DFS referral in `smbclient` when the DFS path in the response is a prefix of the path that was requested
+  * A server could previously return a referral for a path it was not asked about, including one for another server, which redirected later requests for that path to a target of its choosing
 
 ## 1.17.0 - 2026-07-07
 
