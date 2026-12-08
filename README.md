@@ -32,7 +32,7 @@ backlog for features that would be nice to have in this library.
 
 ## Requirements
 
-* Python 3.10+
+* Python 3.11+
 * For Kerberos auth on Linux
     * [python-gssapi](https://github.com/pythongssapi/python-gssapi)
     * [pykrb5](https://github.com/jborean93/pykrb5)
@@ -218,22 +218,14 @@ is sent out from the client so it can get very verbose.
 
 ## Testing
 
-To this module, you need to install some pre-requisites first. This can be done
-by running;
+Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-# Install in current environment.
-# Recommend to have virtual environment installed at .venv path.
-# Dependency groups need pip 25.1+.
-python -m pip install "pip>=25.1"
-pip install -e . --group dev
+uv sync
+uv run pytest -v --cov smbprotocol --cov-report term-missing
 ```
 
-From there to run the basic tests run;
-
-```bash
-python -m pytest -v --cov smbprotocol --cov-report term-missing
-```
+Run `uv lock` after changing the dependencies in `pyproject.toml`.
 
 Before sending the code for review, besides making sure all the test pass,
 check that the code complies with the coding standards:
@@ -270,6 +262,13 @@ lib::setup::smb_server
 ```
 
 This command will also set the required `SMB_*` env vars used in testing.
+
+
+## Releasing
+
+1. Set the version in `pyproject.toml` and push a matching `v*` tag.
+2. CI builds and tests the release and attaches it to a draft GitHub release.
+3. Publishing the draft release uploads it to PyPI.
 
 
 ## Backlog

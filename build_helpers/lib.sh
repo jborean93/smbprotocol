@@ -54,19 +54,17 @@ lib::setup::python_requirements() {
         echo "::group::Installing Python Requirements"
     fi
 
-    echo "Installing smbprotocol"
-    # Getting the version is important so that pip prioritises our local dist
-    python -m pip install build
-    PACKAGE_VERSION="$( python -c "import build.util; print(build.util.project_wheel_metadata('.').get('Version'))" )"
-
-    python -m pip install smbprotocol=="${PACKAGE_VERSION}" \
-        --find-links ./dist \
-        --verbose
-
+    # The test and sanity tools at the versions uv.lock pins, then the wheel
+    # built in dist on its own so the tests run against what is published.
+    # UV_PYTHON selects the interpreter, UV_PROJECT_ENVIRONMENT the venv path.
     echo "Installing dev dependencies"
-    # --group needs pip 25.1+ (PEP 735)
-    python -m pip install "pip>=25.1"
-    python -m pip install --group dev
+    uv sync --locked --no-install-project
+
+    echo "Installing smbprotocol"
+    uv pip install \
+        --python "${UV_PROJECT_ENVIRONMENT:-.venv}" \
+        --no-deps \
+        dist/smbprotocol-*.whl
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
@@ -78,8 +76,8 @@ lib::sanity::run() {
         echo "::group::Running Sanity Checks"
     fi
 
-    python -m black . --check
-    python -m isort . --check-only
+    uv run --no-sync black . --check
+    uv run --no-sync isort . --check-only
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
@@ -93,10 +91,10 @@ lib::tests::run() {
 
     # Make sure the SMB server is up and available before running the tests
     if [ -n "${SMB_SERVER+set}" ]; then
-        python ./build_helpers/check-smb.py
+        uv run --no-sync python ./build_helpers/check-smb.py
     fi
 
-    python -m pytest \
+    uv run --no-sync python -m pytest \
         --verbose \
         --junitxml junit/test-results.xml \
         --cov smbclient \
