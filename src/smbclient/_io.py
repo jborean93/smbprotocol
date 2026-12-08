@@ -1,6 +1,7 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import errno
 import io
 import logging
 import warnings
@@ -16,8 +17,10 @@ from smbprotocol.exceptions import (
     PipeBroken,
     SMBOSError,
     SMBResponseException,
+    SMBSymlinkLoopError,
 )
 from smbprotocol.file_info import FileAttributes, FileEndOfFileInformation
+from smbprotocol.header import NtStatus
 from smbprotocol.ioctl import IOCTLFlags, SMB2IOCTLRequest, SMB2IOCTLResponse
 from smbprotocol.open import (
     CreateDisposition,
@@ -353,6 +356,12 @@ class SMBFileTransaction:
 
             except SMBResponseException as exc:
                 failures.append(SMBOSError(exc.status, self.raw.name))
+
+            except SMBSymlinkLoopError as exc:
+                # Matches the errno raised by os.stat() and friends on a symlink loop.
+                loop_err = SMBOSError(NtStatus.STATUS_STOPPED_ON_SYMLINK, self.raw.name, error_code=errno.ELOOP)
+                loop_err.__cause__ = exc
+                failures.append(loop_err)
 
             finally:
                 responses.append(res)

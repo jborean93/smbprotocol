@@ -439,13 +439,20 @@ def rmtree(path, ignore_errors=False, onerror=None, **kwargs):
                     rmdir(dir_entry.path, **kwargs)
                 except OSError:
                     onerror(rmdir, dir_entry.path, sys.exc_info())
-            elif dir_entry.is_dir():
-                rmtree(dir_entry.path, ignore_errors, onerror, **kwargs)
             else:
                 try:
-                    remove(dir_entry.path, **kwargs)
+                    is_dir = dir_entry.is_dir()
                 except OSError:
-                    onerror(remove, dir_entry.path, sys.exc_info())
+                    # Like shutil.rmtree, an entry that cannot be checked, like a symlink loop, is not a directory.
+                    is_dir = False
+
+                if is_dir:
+                    rmtree(dir_entry.path, ignore_errors, onerror, **kwargs)
+                else:
+                    try:
+                        remove(dir_entry.path, **kwargs)
+                    except OSError:
+                        onerror(remove, dir_entry.path, sys.exc_info())
 
     try:
         rmdir(path, **kwargs)

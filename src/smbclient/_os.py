@@ -902,7 +902,7 @@ def symlink(src, dst, target_is_directory=False, **kwargs):
     try:
         src_stat = stat(norm_src, **kwargs)
     except OSError as err:
-        if err.errno != errno.ENOENT:
+        if err.errno not in (errno.ENOENT, errno.ELOOP):
             raise
     else:
         # If the src actually exists, override the target_is_directory with whatever type src actually is.
@@ -1074,7 +1074,13 @@ def walk(top, topdown=True, onerror=None, follow_symlinks=False, **kwargs):
                     onerror(err)
                 return
 
-            if not entry.is_dir():
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                # Like os.walk, an entry that cannot be checked, like a symlink loop, is not a directory.
+                is_dir = False
+
+            if not is_dir:
                 files.append(entry.name)
                 continue
 
@@ -1588,6 +1594,9 @@ class SMBDirEntry:
             # ENOENT == Missing target, broken symlink
             # STATUS_STOPPED_ON_SYMLINK == Server does not return symlink target info
             # In both cases we just treat the link as not being of the target type.
+            # ELOOP == Symlink loop, also STATUS_STOPPED_ON_SYMLINK but raised like os.DirEntry does.
+            if err.errno == errno.ELOOP:
+                raise
             if err.errno == errno.ENOENT or err.ntstatus == NtStatus.STATUS_STOPPED_ON_SYMLINK:
                 return False
             raise

@@ -134,7 +134,7 @@ def _exists(path, symlink_default, follow_symlinks, **kwargs):
         stat(path, follow_symlinks=follow_symlinks, **kwargs)
         return True
     except OSError as err:
-        if err.errno == errno.ENOENT:
+        if err.errno in (errno.ENOENT, errno.ELOOP):
             return False
         raise
     except SMBLinkRedirectionError:

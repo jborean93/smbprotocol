@@ -1,13 +1,14 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import errno
 import os
 import re
 import stat
 
 import pytest
 
-from smbclient import link, mkdir, open_file, stat, symlink
+from smbclient import link, mkdir, open_file, scandir, stat, symlink, walk
 from smbclient.path import (
     exists,
     getatime,
@@ -20,6 +21,9 @@ from smbclient.path import (
     lexists,
     samefile,
 )
+from smbclient.shutil import rmtree
+from smbprotocol.exceptions import SMBOSError
+from smbprotocol.header import NtStatus
 
 
 def test_exists(smb_share):
@@ -63,6 +67,68 @@ def test_exists_working_symlink(smb_share):
     symlink(src_filename, dst_filename)
 
     assert exists(dst_filename) is True
+
+
+@pytest.mark.skipif(
+    os.name != "nt" and not os.environ.get("SMB_FORCE", False), reason="cannot create symlinks on Samba"
+)
+def test_symlink_loop(smb_share):
+    loop_dir = "%s\\loop" % smb_share
+    link1 = "%s\\link1" % loop_dir
+    link2 = "%s\\link2" % loop_dir
+    link3 = "%s\\link3" % loop_dir
+
+    mkdir(loop_dir)
+    symlink(link2, link1)
+    symlink(link1, link2)
+
+    with pytest.raises(SMBOSError) as exc:
+        stat(link1)
+    assert exc.value.errno == errno.ELOOP
+    assert exc.value.ntstatus == NtStatus.STATUS_STOPPED_ON_SYMLINK
+
+    with pytest.raises(SMBOSError) as exc:
+        open_file(link1)
+    assert exc.value.errno == errno.ELOOP
+
+    # Like os.DirEntry, only a missing target is treated as not being the type.
+    with scandir(loop_dir) as entries:
+        entry = next(e for e in entries if e.name == "link1")
+        assert entry.is_symlink() is True
+
+        with pytest.raises(SMBOSError) as exc:
+            entry.is_dir()
+        assert exc.value.errno == errno.ELOOP
+
+        with pytest.raises(SMBOSError) as exc:
+            entry.is_file()
+        assert exc.value.errno == errno.ELOOP
+
+    assert exists(link1) is False
+    assert lexists(link1) is True
+    assert lexists("%s\\file.txt" % link1) is False
+
+    # The target being part of a loop should not stop a link to it being created.
+    symlink(link1, link3)
+    assert islink(link3) is True
+
+    # Like os.walk and shutil.rmtree, an entry that loops is treated as a file.
+    root, dirs, files = next(walk(loop_dir))
+    assert dirs == []
+    assert sorted(files) == ["link1", "link2", "link3"]
+
+    rmtree(loop_dir)
+    assert lexists(loop_dir) is False
+
+
+def test_exists_symlink_loop(monkeypatch):
+    def raise_eloop(*args, **kwargs):
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), "path")
+
+    monkeypatch.setattr("smbclient.path.stat", raise_eloop)
+
+    assert exists("path") is False
+    assert lexists("path") is False
 
 
 def test_lexists(smb_share):

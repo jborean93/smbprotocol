@@ -1,6 +1,8 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
 import binascii
 import hashlib
 import hmac
@@ -26,6 +28,7 @@ from smbprotocol.exceptions import (
     SMBException,
     SMBLinkRedirectionError,
     SMBResponseException,
+    SMBSymlinkLoopError,
 )
 from smbprotocol.header import (
     Commands,
@@ -53,6 +56,7 @@ from smbprotocol.transport import Tcp
 log = logging.getLogger(__name__)
 
 # Matches Windows NTFS/SMB reparse point evaluation limit.
+# https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
 MAX_SYMLINK_DEPTH = 63
 
 
@@ -1025,7 +1029,7 @@ class Connection:
         """
         return self._send(messages, session_id=sid, tree_id=tid, related=related)
 
-    def receive(self, request, wait=True, timeout=None, resolve_symlinks=True, _symlink_depth=0):
+    def receive(self, request, wait=True, timeout=None, resolve_symlinks=True):
         """
         Polls the message buffer of the TCP connection and waits until a valid
         message is received based on the message_id passed in.
@@ -1046,123 +1050,132 @@ class Connection:
         # Make sure the receiver is still active, if not this raises an exception.
         self._check_worker_running()
 
+        # When a symlink is followed the request, and any related requests, are resent with the resolved path and the
+        # loop continues with the new request. Once the chain is finished the caller's original Request objects are
+        # updated to point to the last requests sent.
+        original_requests = None
+        current_requests = None
+        visited_paths = set()
+        error = None
+
         start_time = time.time()
-        while True:
-            iter_timeout = int(max(timeout - (time.time() - start_time), 1)) if timeout is not None else None
-            if not request.response_event.wait(timeout=iter_timeout):
-                value = request.message["message_id"].get_value()
-                raise SMBException(
-                    f"Connection timeout of {timeout} seconds exceeded while waiting for a message id {value} "
-                    "response from the server"
-                )
-
-            # Use a lock on the request so that in the case of a pending response we have exclusive lock on the event
-            # flag and can clear it without the future pending response taking it over before we first clear the flag.
-            with request.response_event_lock:
-                self._check_worker_running()  # The worker may have failed while waiting for the response, check again
-
-                response = request.response
-                status = response["status"].get_value()
-                if status == NtStatus.STATUS_PENDING and wait:
-                    # Received a pending message, clear the response_event flag and wait again.
-                    request.response_event.clear()
-                    continue
-                elif status == NtStatus.STATUS_STOPPED_ON_SYMLINK and resolve_symlinks:
-                    # Received when we do an Open on a path that contains a symlink. Need to capture all related
-                    # requests and resend the Open + others with the redirected path. First we need to resolve the
-                    # symlink path. This will fail if the symlink is pointing to a location that is not in the same
-                    # tree/share as the original request.
-
-                    # First wait for the other remaining requests to be processed. Their status will also fail and we
-                    # need to make sure we update the old request with the new one properly.
-                    related_requests = [self.outstanding_requests[i] for i in request.related_ids]
-                    [r.response_event.wait() for r in related_requests]
-
-                    # Check if the response has the reparse buffer present.
-                    exp = SMBResponseException(response)
-                    reparse_buffer = next(
-                        iter(e for e in exp.error_details if isinstance(e, SMB2SymbolicLinkErrorResponse)), None
+        try:
+            while True:
+                iter_timeout = int(max(timeout - (time.time() - start_time), 1)) if timeout is not None else None
+                if not request.response_event.wait(timeout=iter_timeout):
+                    value = request.message["message_id"].get_value()
+                    raise SMBException(
+                        f"Connection timeout of {timeout} seconds exceeded while waiting for a message id {value} "
+                        "response from the server"
                     )
-                    if reparse_buffer is None:
-                        # Some SMB server don't return a buffer, only thing we
-                        # can do is raise the exception.
+
+                # Use a lock on the request so that in the case of a pending response we have exclusive lock on the
+                # event flag and can clear it without the future pending response taking it over before we first clear
+                # the flag.
+                with request.response_event_lock:
+                    self._check_worker_running()  # The worker may have failed while waiting for the response
+
+                    response = request.response
+                    status = response["status"].get_value()
+                    if status == NtStatus.STATUS_PENDING and wait:
+                        # Received a pending message, clear the response_event flag and wait again.
+                        request.response_event.clear()
+                        continue
+                    elif (
+                        status == NtStatus.STATUS_STOPPED_ON_SYMLINK
+                        and resolve_symlinks
+                        # Related requests in a compound can fail with the same status, only a create can be redirected.
+                        and request.message["command"].get_value() == Commands.SMB2_CREATE
+                    ):
+                        # Received when we do an Open on a path that contains a symlink. Wait for the related
+                        # requests, their status will also fail, and resend them all with the redirected path.
+                        related_requests = [self.outstanding_requests[i] for i in request.related_ids]
+                        [r.response_event.wait() for r in related_requests]
+
+                        # Their responses have all been received so they can be removed now, this needs to happen
+                        # before update_request changes the message_id of the original requests.
+                        current_requests = [request] + related_requests
+                        for r in current_requests:
+                            self.outstanding_requests.pop(r.message["message_id"].get_value(), None)
+                        if original_requests is None:
+                            original_requests = current_requests
+
+                        current_requests = self._redirect_symlink(request, response, related_requests, visited_paths)
+                        request = current_requests[0]
+                        start_time = time.time()  # Each redirected request gets the full timeout.
+                        continue
+                    else:
+                        # now we have a retrieval request for the response, we can delete
+                        # the request from the outstanding requests
                         message_id = request.message["message_id"].get_value()
                         self.outstanding_requests.pop(message_id, None)
-                        raise exp
 
-                    # Now create a new request with the new path the symlink points to.
-                    session = self.session_table[request.session_id]
-                    tree = session.tree_connect_table[request.message["tree_id"].get_value()]
+                        if status not in [NtStatus.STATUS_SUCCESS, NtStatus.STATUS_PENDING]:
+                            raise SMBResponseException(response)
 
-                    old_create = request.get_message_data()
-                    tree_share_name = tree.share_name + "\\"
-                    original_path = tree_share_name + to_text(
-                        old_create["buffer_path"].get_value(), encoding="utf-16-le"
-                    )
-                    new_path = reparse_buffer.resolve_path(original_path)[len(tree_share_name) :]
+                        break
 
-                    if _symlink_depth >= MAX_SYMLINK_DEPTH:
-                        for old_request in [request] + related_requests:
-                            self.outstanding_requests.pop(old_request.message["message_id"].get_value(), None)
-                        raise SMBLinkRedirectionError(
-                            f"Exceeded maximum symlink redirection depth of {MAX_SYMLINK_DEPTH}",
-                            original_path,
-                            tree_share_name + new_path,
-                        )
+        except (SMBResponseException, SMBLinkRedirectionError) as exc:
+            # The original requests still need to be updated before raising.
+            error = exc
 
-                    new_open = Open(tree, new_path)
-                    create_req = new_open.create(
-                        old_create["impersonation_level"].get_value(),
-                        old_create["desired_access"].get_value(),
-                        old_create["file_attributes"].get_value(),
-                        old_create["share_access"].get_value(),
-                        old_create["create_disposition"].get_value(),
-                        old_create["create_options"].get_value(),
-                        create_contexts=old_create["buffer_contexts"].get_value(),
-                        send=False,
-                    )[0]
+        if original_requests is not None:
+            # The related responses need to be received before they are copied to the original requests.
+            [r.response_event.wait() for r in current_requests]
+            for old_request, new_request in zip(original_requests, current_requests):
+                old_request.update_request(new_request)
 
-                    # Now add all the related requests (if any) to send as a compound request.
-                    new_msgs = [create_req] + [r.get_message_data() for r in related_requests]
-                    new_requests = self.send_compound(new_msgs, session.session_id, tree.tree_connect_id, related=True)
-
-                    # Verify that the first request was successful before updating the related requests with the new
-                    # info.
-                    error = None
-                    try:
-                        new_response = self.receive(
-                            new_requests[0],
-                            wait=wait,
-                            timeout=timeout,
-                            resolve_symlinks=True,
-                            _symlink_depth=_symlink_depth + 1,
-                        )
-                    except (SMBResponseException, SMBLinkRedirectionError) as exc:
-                        # We need to make sure we fix up the remaining responses before throwing this.
-                        error = exc
-                    [r.response_event.wait() for r in new_requests]
-
-                    # Update the old requests with the new response information
-                    for i, old_request in enumerate([request] + related_requests):
-                        self.outstanding_requests.pop(old_request.message["message_id"].get_value(), None)
-                        old_request.update_request(new_requests[i])
-
-                    if error:
-                        raise error
-
-                    return new_response
-                else:
-                    # now we have a retrieval request for the response, we can delete
-                    # the request from the outstanding requests
-                    message_id = request.message["message_id"].get_value()
-                    self.outstanding_requests.pop(message_id, None)
-
-                    if status not in [NtStatus.STATUS_SUCCESS, NtStatus.STATUS_PENDING]:
-                        raise SMBResponseException(response)
-
-                    break
+        if error:
+            raise error
 
         return response
+
+    def _redirect_symlink(
+        self,
+        request: Request,
+        response: SMB2HeaderResponse,
+        related_requests: list[Request],
+        visited_paths: set[str],
+    ) -> list[Request]:
+        """Resends the create and related requests with the resolved symlink path."""
+        exp = SMBResponseException(response)
+        reparse_buffer = next(iter(e for e in exp.error_details if isinstance(e, SMB2SymbolicLinkErrorResponse)), None)
+        if reparse_buffer is None:
+            # Some SMB server don't return a buffer, only thing we can do is raise the exception.
+            raise exp
+
+        session = self.session_table[request.session_id]
+        tree = session.tree_connect_table[request.message["tree_id"].get_value()]
+
+        old_create = request.get_message_data()
+        tree_share_name = tree.share_name + "\\"
+        original_path = tree_share_name + to_text(old_create["buffer_path"].get_value(), encoding="utf-16-le")
+        target_path = reparse_buffer.resolve_path(original_path)
+
+        # Compared case sensitively, the server should return the same literal target for the same link.
+        visited_paths.add(original_path)
+        if target_path in visited_paths:
+            raise SMBSymlinkLoopError("Symlink loop detected", original_path, target_path)
+        if len(visited_paths) > MAX_SYMLINK_DEPTH:
+            raise SMBSymlinkLoopError(
+                f"Exceeded maximum symlink redirection depth of {MAX_SYMLINK_DEPTH}", original_path, target_path
+            )
+
+        new_open = Open(tree, target_path[len(tree_share_name) :])
+        create_req = new_open.create(
+            old_create["impersonation_level"].get_value(),
+            old_create["desired_access"].get_value(),
+            old_create["file_attributes"].get_value(),
+            old_create["share_access"].get_value(),
+            old_create["create_disposition"].get_value(),
+            old_create["create_options"].get_value(),
+            create_contexts=old_create["buffer_contexts"].get_value(),
+            send=False,
+        )[0]
+
+        # Now add all the related requests (if any) to send as a compound request.
+        new_msgs = [create_req] + [r.get_message_data() for r in related_requests]
+        return self.send_compound(new_msgs, session.session_id, tree.tree_connect_id, related=True)
 
     def echo(self, sid=0, timeout=60, credit_request=1):
         """

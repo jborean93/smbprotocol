@@ -38,12 +38,18 @@ from smbprotocol.exceptions import (
     SMBConnectionClosed,
     SMBException,
     SMBLinkRedirectionError,
+    SMBSymlinkLoopError,
     StoppedOnSymlink,
     SymbolicLinkErrorFlags,
 )
-from smbprotocol.header import Smb2Flags, SMB2HeaderRequest, SMB2HeaderResponse
+from smbprotocol.header import (
+    Commands,
+    Smb2Flags,
+    SMB2HeaderRequest,
+    SMB2HeaderResponse,
+)
 from smbprotocol.ioctl import SMB2IOCTLRequest
-from smbprotocol.open import SMB2CreateRequest
+from smbprotocol.open import SMB2CloseRequest, SMB2CreateRequest
 from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
@@ -1388,7 +1394,11 @@ class TestConnection:
         assert len(connection.outstanding_requests) == 0
 
     @staticmethod
-    def _setup_symlink_chain(monkeypatch, symlink_hops):
+    def _setup_symlink_chain(monkeypatch, links, start="link0", related=False):
+        """Sets up a connection where opening a path returns STATUS_STOPPED_ON_SYMLINK while links(path) returns a
+        target. Targets starting with \\??\\ are sent as absolute links, otherwise relative. When related is True
+        each create is compounded with a close request. Returns the connection, the initial requests, and a list of
+        the paths opened by the redirected requests."""
         connection = Connection(uuid.uuid4(), "server", 445)
         connection.dialect = Dialects.SMB_3_1_1
         monkeypatch.setattr(connection, "_check_worker_running", lambda: None)
@@ -1401,13 +1411,14 @@ class TestConnection:
         tree.tree_connect_id = 1
         session.tree_connect_table[1] = tree
 
-        hops = [0]
+        opened = []
 
         def make_request(msg_id, path):
             create = SMB2CreateRequest()
             create["buffer_path"] = path.encode("utf-16-le")
             hdr = SMB2HeaderRequest()
             hdr["message_id"] = msg_id
+            hdr["command"] = Commands.SMB2_CREATE
             hdr["tree_id"] = 1
             hdr["data"] = create.pack()
             req = Request(hdr, SMB2CreateRequest, connection, session_id=1)
@@ -1415,10 +1426,14 @@ class TestConnection:
 
             resp = SMB2HeaderResponse()
             resp["message_id"] = msg_id
-            if symlink_hops is None or msg_id < symlink_hops:
+            target = links(path)
+            if target is not None:
                 sym = SMB2SymbolicLinkErrorResponse()
-                sym["flags"] = SymbolicLinkErrorFlags.SYMLINK_FLAG_RELATIVE
-                sym.set_name(f"link{msg_id + 1}", f"link{msg_id + 1}")
+                if target.startswith("\\??\\"):
+                    sym["flags"] = SymbolicLinkErrorFlags.SYMLINK_FLAG_ABSOLUTE
+                else:
+                    sym["flags"] = SymbolicLinkErrorFlags.SYMLINK_FLAG_RELATIVE
+                sym.set_name(target, target)
                 ctx = SMB2ErrorContextResponse()
                 ctx["error_context_data"] = sym
                 err = SMB2ErrorResponse()
@@ -1431,32 +1446,140 @@ class TestConnection:
 
             req.response = resp
             req.response_event.set()
-            return req
+            requests = [req]
+
+            if related:
+                related_id = msg_id + 1000
+                close_hdr = SMB2HeaderRequest()
+                close_hdr["message_id"] = related_id
+                close_hdr["command"] = Commands.SMB2_CLOSE
+                close_hdr["tree_id"] = 1
+                close = SMB2CloseRequest()
+                close["file_id"] = b"\xff" * 16
+                close_hdr["data"] = close.pack()
+                close_req = Request(close_hdr, SMB2CloseRequest, connection, session_id=1)
+                connection.outstanding_requests[related_id] = close_req
+                req.related_ids = [related_id]
+
+                close_resp = SMB2HeaderResponse()
+                close_resp["message_id"] = related_id
+                # A related request fails with the same status and error data as the create it follows.
+                close_resp["status"] = resp["status"].get_value()
+                close_resp["data"] = resp["data"].get_value()
+                close_req.response = close_resp
+                close_req.response_event.set()
+                requests.append(close_req)
+
+            return requests
 
         def fake_send_compound(msgs, sid, tid, related=False):
-            hops[0] += 1
-            return [make_request(hops[0], f"link{hops[0]}")]
+            path = msgs[0]["buffer_path"].get_value().decode("utf-16-le")
+            opened.append(path)
+            return make_request(len(opened), path)
 
         monkeypatch.setattr(connection, "send_compound", fake_send_compound)
-        return connection, make_request(0, "link0"), hops
+        return connection, make_request(0, start), opened
 
     def test_stopped_on_symlink_within_max_depth(self, monkeypatch):
-        connection, request, hops = self._setup_symlink_chain(monkeypatch, symlink_hops=3)
+        links = {"link0": "link1", "link1": "link2", "link2": "link3"}
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, links.get)
 
         response = connection.receive(request)
 
         assert response["status"].get_value() == NtStatus.STATUS_SUCCESS
-        assert hops[0] == 3
+        assert opened == ["link1", "link2", "link3"]
         assert len(connection.outstanding_requests) == 0
 
     def test_stopped_on_symlink_exceeds_max_depth(self, monkeypatch):
-        connection, request, hops = self._setup_symlink_chain(monkeypatch, symlink_hops=None)
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, lambda p: f"link{int(p[4:]) + 1}")
 
         with pytest.raises(
-            SMBLinkRedirectionError,
+            SMBSymlinkLoopError,
             match=f"Exceeded maximum symlink redirection depth of {MAX_SYMLINK_DEPTH}",
         ):
             connection.receive(request)
 
-        assert hops[0] == MAX_SYMLINK_DEPTH
+        assert len(opened) == MAX_SYMLINK_DEPTH
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_self_loop(self, monkeypatch):
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, {"link0": "link0"}.get)
+
+        with pytest.raises(SMBSymlinkLoopError, match="Symlink loop detected") as exc:
+            connection.receive(request)
+
+        assert opened == []
+        assert isinstance(exc.value, SMBLinkRedirectionError)
+        assert str(exc.value) == "Symlink loop detected: '\\\\server\\share\\link0' -> '\\\\server\\share\\link0'"
+        assert exc.value.path == "\\\\server\\share\\link0"
+        assert exc.value.target == "\\\\server\\share\\link0"
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_loop(self, monkeypatch):
+        links = {"link0": "link1", "link1": "link2", "link2": "link1"}
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, links.get)
+
+        with pytest.raises(SMBSymlinkLoopError, match="Symlink loop detected") as exc:
+            connection.receive(request)
+
+        assert opened == ["link1", "link2"]
+        assert exc.value.path == "\\\\server\\share\\link2"
+        assert exc.value.target == "\\\\server\\share\\link1"
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_case_is_not_a_loop(self, monkeypatch):
+        # Paths are compared case sensitively so a different case is followed rather than treated as a loop.
+        links = {"link0": "LINK0"}
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, links.get)
+
+        response = connection.receive(request)
+
+        assert response["status"].get_value() == NtStatus.STATUS_SUCCESS
+        assert opened == ["LINK0"]
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_unresolvable_target_mid_chain(self, monkeypatch):
+        links = {"link0": "link1", "link1": "\\??\\C:\\local"}
+        connection, (request,), opened = self._setup_symlink_chain(monkeypatch, links.get)
+
+        with pytest.raises(SMBLinkRedirectionError, match="Cannot resolve link targets that point to a local path"):
+            connection.receive(request)
+
+        assert opened == ["link1"]
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_with_related_request(self, monkeypatch):
+        links = {"link0": "link1", "link1": "link2"}
+        connection, (request, close), opened = self._setup_symlink_chain(monkeypatch, links.get, related=True)
+
+        response = connection.receive(request)
+
+        assert response["status"].get_value() == NtStatus.STATUS_SUCCESS
+        assert opened == ["link1", "link2"]
+
+        # The caller's requests now point to the last compound sent, only the final close is still outstanding.
+        assert request.message["message_id"].get_value() == 2
+        assert close.message["message_id"].get_value() == 1002
+        assert list(connection.outstanding_requests) == [1002]
+
+        close_response = connection.receive(close)
+        assert close_response["status"].get_value() == NtStatus.STATUS_SUCCESS
+        assert len(connection.outstanding_requests) == 0
+
+    def test_stopped_on_symlink_loop_with_related_request(self, monkeypatch):
+        links = {"link0": "link1", "link1": "link0"}
+        connection, (request, close), opened = self._setup_symlink_chain(monkeypatch, links.get, related=True)
+
+        with pytest.raises(SMBSymlinkLoopError, match="Symlink loop detected"):
+            connection.receive(request)
+
+        assert opened == ["link1"]
+        assert request.message["message_id"].get_value() == 1
+        assert close.message["message_id"].get_value() == 1001
+        assert len(connection.outstanding_requests) == 0
+
+        # The close also failed with STATUS_STOPPED_ON_SYMLINK but only a create can be redirected.
+        with pytest.raises(StoppedOnSymlink):
+            connection.receive(close)
+
         assert len(connection.outstanding_requests) == 0
