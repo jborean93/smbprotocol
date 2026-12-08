@@ -429,6 +429,26 @@ def test_makedirs_file_as_parent(smb_share):
         smbclient.makedirs(dirpath)
 
 
+def test_makedirs_missing_share(smb_real, monkeypatch):
+    # Guard the real mkdir so a regression fails fast instead of hanging CI.
+    real_mkdir = smbclient._os.mkdir
+    calls = []
+
+    def guarded_mkdir(p, **kwargs):
+        calls.append(p)
+        if len(calls) > 10:
+            pytest.fail(f"makedirs did not stop at the share root: {calls}")
+        return real_mkdir(p, **kwargs)
+
+    monkeypatch.setattr(smbclient._os, "mkdir", guarded_mkdir)
+
+    bad_path = rf"\\{smb_real[2]}\does_not_exist\folder\sub"
+    with pytest.raises(SMBOSError):
+        smbclient.makedirs(bad_path, exist_ok=True, username=smb_real[0], password=smb_real[1], port=smb_real[3])
+
+    assert len(calls) <= 3
+
+
 def test_read_text_file(smb_share):
     file_path = rf"{smb_share}\file.txt"
     file_contents = "File Contents\nNewline"
