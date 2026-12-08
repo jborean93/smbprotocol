@@ -47,7 +47,13 @@ class SMBOSError(OSError, SMBException):
     smbprotocol raises into an error that is compatible with OSError.
     """
 
-    def __init__(self, ntstatus, filename, filename2=None):
+    def __init__(self, ntstatus, filename, filename2=None, *, error_code=None):
+        """
+        :param ntstatus: The NtStatus returned by the server.
+        :param filename: The path the error relates to.
+        :param filename2: An optional second path the error relates to.
+        :param error_code: Set the errno instead of deriving it from ntstatus, for errors detected by the client.
+        """
         self.ntstatus = ntstatus
         self.filename2 = os.fspath(filename2) if filename2 else None
 
@@ -73,6 +79,8 @@ class SMBOSError(OSError, SMBException):
             NtStatus.STATUS_DIRECTORY_NOT_EMPTY: errno.ENOTEMPTY,
             NtStatus.STATUS_END_OF_FILE: getattr(errno, "ENODATA", 120),  # Not present on py2 for Windows.
         }.get(ntstatus, (0, f"Unknown NtStatus error returned '{ntstatus_name}'"))
+        if error_code is not None:
+            error_details = error_code
 
         if not isinstance(error_details, tuple):
             error_details = (error_details, os.strerror(error_details))
@@ -107,6 +115,14 @@ class SMBLinkRedirectionError(SMBException):
 
     def __str__(self):
         return self.message
+
+
+class SMBSymlinkLoopError(SMBLinkRedirectionError):
+    """Raised when following symlinks loops back on itself or exceeds the maximum number of symlinks to follow."""
+
+    @property
+    def message(self):
+        return f"{self.args[0]}: '{self.path}' -> '{self.target}'"
 
 
 class SMBUnsupportedFeature(SMBException):

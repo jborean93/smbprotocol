@@ -1,5 +1,7 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import errno
+import os
 import re
 
 import pytest
@@ -57,6 +59,13 @@ class TestSMBOSError:
         with pytest.raises(SMBOSError) as err:
             raise SMBOSError(NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, "filéname", "filéname2")
         assert str(err.value) == "[Error 2] [NtStatus 0xc0000034] No such file or directory: 'filéname' -> 'filéname2'"
+
+    def test_error_with_error_code(self):
+        with pytest.raises(SMBOSError) as err:
+            raise SMBOSError(NtStatus.STATUS_STOPPED_ON_SYMLINK, "filéname", error_code=errno.ELOOP)
+        assert err.value.errno == errno.ELOOP
+        assert err.value.ntstatus == NtStatus.STATUS_STOPPED_ON_SYMLINK
+        assert str(err.value) == f"[Error {errno.ELOOP}] [NtStatus 0x8000002d] {os.strerror(errno.ELOOP)}: 'filéname'"
 
     def test_caught_with_smbexception(self):
         with pytest.raises(SMBException) as err:
