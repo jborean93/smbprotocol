@@ -40,6 +40,10 @@ from smbprotocol.open import (
 log = logging.getLogger(__name__)
 
 
+# Characters that are not valid in a file name returned by the server and that change how the name is treated in a
+# local or remote path.
+_INVALID_ENTRY_NAME_CHARS = ("\\", "/", ":", "\x00")
+
 SEEK_SET = io.SEEK_SET
 SEEK_CUR = io.SEEK_CUR
 SEEK_END = io.SEEK_END
@@ -689,7 +693,30 @@ class SMBDirectoryIO(SMBRawIO):
                 continue
 
             query_flags = 0  # Only the first request should have set SMB2_RESTART_SCANS
-            yield from entries
+            for entry in entries:
+                self._check_entry_name(entry)
+                yield entry
+
+    def _check_entry_name(self, entry):
+        # The name is set by the server and is joined to local and remote paths by the caller. A valid name is a
+        # single path component [MS-FSCC 2.1.5.2], one that contains a path separator, or a ':' which ntpath treats as
+        # a drive, could be used by the server to redirect the caller to a path outside of the directory.
+        name = entry["file_name"].get_value().decode("utf-16-le")
+        invalid_chars = [c for c in _INVALID_ENTRY_NAME_CHARS if c in name]
+        if name and not invalid_chars:
+            return
+
+        if not name:
+            msg = "Server returned an empty file name in the directory listing"
+        else:
+            chars = ", ".join(repr(c) for c in invalid_chars)
+            msg = f"Server returned the file name {name!r} in the directory listing which contains the invalid character {chars}"
+            if not any(c in name for c in ("/", "\x00")):
+                # A '\\' or ':' is valid in a POSIX file name, Samba returns the name as is with 'mangled names = no'.
+                # The file cannot be opened by this name as the server treats them as a path or stream separator.
+                msg += ", the server may be configured to not mangle file names that are invalid for SMB"
+
+        raise SMBOSError(NtStatus.STATUS_OBJECT_NAME_INVALID, self.name, error_code=errno.EINVAL, error_msg=msg)
 
     def readable(self):
         return False

@@ -43,6 +43,19 @@ class TestSMBAuthenticationError:
             raise SMBAuthenticationError("auth error")
         assert str(exc.value) == "auth error"
 
+    def test_error_with_error_msg(self):
+        with pytest.raises(SMBOSError) as err:
+            raise SMBOSError(NtStatus.STATUS_OBJECT_NAME_INVALID, "filéname", error_code=errno.EINVAL, error_msg="msg")
+        assert err.value.errno == errno.EINVAL
+        assert err.value.strerror == "msg"
+        assert str(err.value) == f"[Error {errno.EINVAL}] [NtStatus 0xc0000033] msg: 'filéname'"
+
+    def test_error_with_error_msg_and_known_status(self):
+        with pytest.raises(SMBOSError) as err:
+            raise SMBOSError(NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, "filéname", error_msg="msg")
+        assert err.value.errno == errno.ENOENT
+        assert str(err.value) == "[Error 2] [NtStatus 0xc0000034] msg: 'filéname'"
+
     def test_caught_with_smbexception(self):
         with pytest.raises(SMBException) as exc:
             raise SMBAuthenticationError("auth error")
