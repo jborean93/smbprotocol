@@ -203,3 +203,65 @@ def test_raw_io_translates_smb_response_to_os_error(mocker):
 
     assert exc_info.value.ntstatus == NtStatus.STATUS_BAD_NETWORK_NAME
     assert exc_info.value.filename == path
+
+
+def _pooled_session(mocker, encrypt_data=False, supports_encryption=True, encryption_key=b"\x01" * 16):
+    connection = mocker.MagicMock()
+    connection.transport.connected = True
+    connection.supports_encryption = supports_encryption
+
+    session = mocker.MagicMock(spec=["username", "encrypt_data", "encryption_key", "signing_required"])
+    session.username = "user"
+    session.encrypt_data = encrypt_data
+    session.encryption_key = encryption_key
+    session.signing_required = True
+    connection.session_table = {1: session}
+
+    return {"server:445": connection}, session
+
+
+def test_register_session_enables_encryption_on_existing_session(mocker):
+    cache, session = _pooled_session(mocker)
+
+    actual = pool.register_session("server", username="user", encrypt=True, connection_cache=cache)
+
+    assert actual is session
+    assert session.encrypt_data is True
+    assert session.signing_required is False
+
+
+def test_register_session_existing_session_encrypt_not_specified(mocker):
+    cache, session = _pooled_session(mocker)
+
+    actual = pool.register_session("server", username="user", connection_cache=cache)
+
+    assert actual is session
+    assert session.encrypt_data is False
+    assert session.signing_required is True
+
+
+def test_register_session_cannot_disable_encryption_on_existing_session(mocker):
+    cache, session = _pooled_session(mocker, encrypt_data=True)
+
+    with pytest.raises(ValueError, match="Cannot disable encryption on an already negotiated session"):
+        pool.register_session("server", username="user", encrypt=False, connection_cache=cache)
+
+    assert session.encrypt_data is True
+
+
+@pytest.mark.parametrize(
+    "supports_encryption, encryption_key",
+    [
+        (False, b"\x01" * 16),  # Dialect or server does not support encryption
+        (None, b"\x01" * 16),  # SMB 2.x
+        (True, None),  # Guest or anonymous session
+    ],
+)
+def test_register_session_cannot_enable_encryption_when_unsupported(mocker, supports_encryption, encryption_key):
+    cache, session = _pooled_session(mocker, supports_encryption=supports_encryption, encryption_key=encryption_key)
+
+    with pytest.raises(ValueError, match="Cannot enable encryption on an already negotiated session"):
+        pool.register_session("server", username="user", encrypt=True, connection_cache=cache)
+
+    assert session.encrypt_data is False
+    assert session.signing_required is True

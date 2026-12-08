@@ -442,7 +442,13 @@ def register_session(
         if session.encrypt_data and not encrypt:
             raise ValueError("Cannot disable encryption on an already negotiated session.")
         elif not session.encrypt_data and encrypt:
-            session.encrypt = True
+            # The keys are derived during the session setup so encryption can be enabled on the existing session as
+            # long as the connection supports it and the session has a key, guest and anonymous sessions do not.
+            if not connection.supports_encryption or not session.encryption_key:
+                raise ValueError("Cannot enable encryption on an already negotiated session that does not support it.")
+
+            session.encrypt_data = True
+            session.signing_required = False  # encryption covers signing
 
     return session
 
