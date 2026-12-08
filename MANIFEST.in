@@ -1,2 +1,7 @@
 include LICENSE
 include CHANGELOG.md
+exclude .coverage
+exclude .gitignore
+recursive-include build_helpers *
+recursive-include tests *
+recursive-exclude tests *.pyc

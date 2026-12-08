@@ -115,4 +115,3 @@ ENV/
 build-scripts/.vagrant
 tests/integration/.vagrant/
 tests/integration/artifact.zip
-uv.lock

@@ -24,9 +24,7 @@ from smbclient._os import (
     scandir,
 )
 from smbclient._os import stat as smbclient_stat
-from smbclient._os import (
-    symlink,
-)
+from smbclient._os import symlink
 from smbclient.path import isdir, islink, samefile
 from smbprotocol import MAX_PAYLOAD_SIZE
 from smbprotocol.exceptions import SMBOSError

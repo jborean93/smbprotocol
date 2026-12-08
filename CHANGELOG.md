@@ -2,6 +2,9 @@
 
 ## 1.18.0 - TBD
 
+* Drop support for Python 3.10, minimum version is now 3.11
+* Added support for Python 3.15
+
 ## 1.17.0 - 2026-07-07
 
 * Drop support for Python 3.9, minimum verison if now 3.10

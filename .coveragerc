@@ -1,0 +1,9 @@
+[paths]
+smbclient =
+    src/smbclient
+    **/dist-packages/smbclient
+    **/site-packages/smbclient
+smbprotocol =
+    src/smbprotocol
+    **/dist-packages/smbprotocol
+    **/site-packages/smbprotocol
