@@ -303,9 +303,10 @@ def makedirs(path, exist_ok=False, **kwargs):
                 if not create_queue and not exist_ok:
                     raise
             elif err.errno == errno.ENOENT:
-                # Check if the parent path has already been created to avoid getting in an endless loop.
+                # Stop if the parent already exists or there is no parent left to try. dirname() returns the
+                # share root unchanged, so a missing share would otherwise retry the root forever.
                 parent_path = ntpath.dirname(mkdir_path)
-                if present_parent == parent_path:
+                if present_parent == parent_path or parent_path == mkdir_path:
                     raise
                 else:
                     create_queue.append(parent_path)

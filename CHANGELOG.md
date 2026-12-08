@@ -7,6 +7,7 @@
 * Detect symlink loops and limit symlink redirection to 63 links when opening a path, these now raise the new `SMBSymlinkLoopError`, a subclass of `SMBLinkRedirectionError`, rather than hitting Python's recursion limit
   * `smbclient` functions raise `SMBOSError` with `errno.ELOOP` for these, like the builtin `os` functions, and `smbclient.path.exists` and `lexists` return `False`
 * Fix requests being left in `Connection.outstanding_requests` when a symlink cannot be followed, for example when it points to a local path or another share
+* Fix `smbclient.makedirs` looping forever when the share does not exist and the server reports it as `STATUS_NOT_FOUND` - https://github.com/jborean93/smbprotocol/issues/372
 
 ## 1.17.0 - 2026-07-07
 
