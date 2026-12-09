@@ -1900,7 +1900,7 @@ class TestOpen:
                 lease_request = SMB2CreateRequestLeaseV2()
                 lease_request["parent_lease_key"] = b"\x00" * 16
                 lease_request["epoch"] = b"\x00\x00"
-                
+
             lease_request["lease_key"] = os.urandom(16)
             lease_request["lease_state"] = (
                 LeaseState.SMB2_LEASE_READ_CACHING

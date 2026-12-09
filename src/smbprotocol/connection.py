@@ -1,16 +1,20 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
 import binascii
 import hashlib
 import hmac
 import logging
 import os
+import queue
 import struct
 import threading
 import time
 import typing as t
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import datetime
 from threading import Lock
 
@@ -41,8 +45,10 @@ from smbprotocol.open import (
     RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
+    SMB2LeaseBreakResponse,
     SMB2OplockBreakAcknowledgment,
     SMB2OplockBreakNotification,
+    SMB2OplockBreakResponse,
 )
 from smbprotocol.structure import (
     BytesField,
@@ -872,6 +878,11 @@ class Connection:
         # The thread that will handle message processing.
         self._t_worker = None
 
+        # Processes the messages the server sends without a matching request, like oplock and lease breaks.
+        self._unsolicited_dispatcher = _UnsolicitedMessageDispatcher(
+            f"msg_dispatcher-{self.server_name}:{self.port}", self._process_unsolicited
+        )
+
     def connect(self, dialect=None, timeout=60, preferred_encryption_algos=None, preferred_signing_algos=None):
         """
         Will connect to the target server and negotiate the capabilities
@@ -1002,6 +1013,9 @@ class Connection:
         self.transport.close()
         if self._t_worker and self._t_worker.ident != threading.get_ident():
             self._t_worker.join(timeout=2)
+
+        # The message processing thread stops the dispatcher once it exits.
+        self._unsolicited_dispatcher.join(timeout=2)
 
     def send(
         self, message, sid=None, tid=None, credit_request=None, message_id=None, async_id=None, force_signature=False
@@ -1420,9 +1434,9 @@ class Connection:
                         # Sent by the server on its own, like an oplock or lease break, so there is no request to
                         # match against. A failure here must not kill the worker and with it the connection.
                         try:
-                            self._process_unsolicited(header)
+                            self._queue_unsolicited(header)
                         except Exception:
-                            log.exception("Failed to process unsolicited message from the server")
+                            log.exception("Failed to queue unsolicited message from the server")
                         continue
 
                     request = self.outstanding_requests[message_id]
@@ -1469,13 +1483,6 @@ class Connection:
                         # request queue.
                         if request.message["reserved"].get_value() == 1:
                             self.outstanding_requests.pop(message_id, None)
-
-                    if request.on_response is not None and status != NtStatus.STATUS_PENDING:
-                        self.outstanding_requests.pop(message_id, None)
-                        try:
-                            request.on_response(header)
-                        except Exception:
-                            log.exception("Failed to process the response for message id %d", message_id)
         except Exception as exc:
             log.exception("SMB receive worker died (outstanding=%d)", len(self.outstanding_requests))
 
@@ -1491,72 +1498,102 @@ class Connection:
             for request in self.outstanding_requests.values():
                 request.response_event.set()
 
-    def _process_unsolicited(self, header):
+            # No more unsolicited messages can arrive, stop the dispatcher once it processed the ones queued.
+            self._unsolicited_dispatcher.stop()
+
+    def _queue_unsolicited(self, header: SMB2HeaderResponse) -> None:
         """
-        Processes a message the server sent without a matching request, identified by the MessageId
-        0xFFFFFFFFFFFFFFFF. As per [MS-SMB2] 3.2.5.1.2, only SMB2 OPLOCK_BREAK notifications are processed and any
-        other message is discarded.
+        Queues a message the server sent without a matching request, identified by the MessageId 0xFFFFFFFFFFFFFFFF,
+        for the dispatcher thread so that processing it does not block the message processing thread.
 
         :param header: The SMB2HeaderResponse of the unsolicited message.
         """
-        # No request consumed a credit for this message so only what the server explicitly granted is added.
+        # No request consumed a credit for this message so only what the server explicitly granted is added. This is
+        # done here and not on the dispatcher thread so the credits are available for the next request right away.
         credit_response = header["credit_response"].get_value()
         if credit_response > 0:
             with self.sequence_lock:
                 self.sequence_window["high"] += credit_response
 
-        command = header["command"].get_value()
-        if command != Commands.SMB2_OPLOCK_BREAK:
-            log.warning("Discarding unsolicited message from the server with command %s", header["command"])
-            return
+        self._unsolicited_dispatcher.put(header)
 
+    def _process_unsolicited(self, header: SMB2HeaderResponse) -> None:
+        """
+        Processes a message the server sent without a matching request, on the dispatcher thread. As per [MS-SMB2]
+        3.2.5.1.2, only SMB2 OPLOCK_BREAK notifications are processed and any other message is discarded.
+
+        :param header: The SMB2HeaderResponse of the unsolicited message.
+        """
+        command = header["command"].get_value()
+        if command == Commands.SMB2_OPLOCK_BREAK:
+            self._process_break(header)
+        else:
+            log.warning("Discarding unsolicited message from the server with command %s", header["command"])
+
+    def _process_break(self, header: SMB2HeaderResponse) -> None:
+        """
+        Processes an SMB2 OPLOCK_BREAK notification as per [MS-SMB2] 3.2.5.19.
+
+        :param header: The SMB2HeaderResponse of the notification.
+        """
         # The StructureSize differentiates an oplock from a lease break notification, [MS-SMB2] 3.2.5.19.
         b_data = header["data"].get_value()
         structure_size = struct.unpack("<H", b_data[:2])[0]
         if structure_size == 44:
-            notification = SMB2LeaseBreakNotification()
-            process_break = self._process_lease_break
+            lease_notification = SMB2LeaseBreakNotification()
+            lease_notification.unpack(b_data)
+            log.debug("%s", lease_notification)
+            self._process_lease_break(lease_notification)
         elif structure_size == 24:
-            notification = SMB2OplockBreakNotification()
-            process_break = self._process_oplock_break
+            oplock_notification = SMB2OplockBreakNotification()
+            oplock_notification.unpack(b_data)
+            log.debug("%s", oplock_notification)
+            self._process_oplock_break(oplock_notification)
         else:
             log.warning("Discarding SMB2 OPLOCK_BREAK notification with unknown structure size %d", structure_size)
-            return
 
-        notification.unpack(b_data)
-        log.debug("%s", notification)
-        process_break(notification)
-
-    def _iter_opens(self):
+    def _iter_opens(self) -> t.Iterator[Open]:
         """
         Yields every open across all the sessions of this connection. The tables are copied first as the thread
-        that owns an open can add or remove entries while this runs on the receive thread.
+        that owns an open can add or remove entries while this runs on the break dispatcher thread.
         """
         for session in list(self.session_table.values()):
             yield from list(session.open_table.values())
 
-    def _send_break_acknowledgment(self, ack, open, on_failure):
+    def _find_open(self, file_id: bytes) -> Open | None:
         """
-        Sends an oplock or lease break acknowledgment on the session and tree of the open it is for. Nothing calls
-        receive() for it, the response is handled on the receive thread instead. This also runs on the receive thread
-        so the response cannot be processed before the handler is set.
+        Finds the open with the file id across all the sessions of this connection.
+
+        :param file_id: The FileId of the open.
+        :return: The Open or None if no session has an open with that file id.
+        """
+        for session in list(self.session_table.values()):
+            open = session.open_table.get(file_id)
+            if open is not None:
+                return open
+
+        return None
+
+    def _send_break_acknowledgment(
+        self, ack: SMB2OplockBreakAcknowledgment | SMB2LeaseBreakAcknowledgment, open: Open
+    ) -> SMB2HeaderResponse | None:
+        """
+        Sends an oplock or lease break acknowledgment on the session and tree of the open it is for and waits for
+        the response.
 
         :param ack: The SMB2OplockBreakAcknowledgment or SMB2LeaseBreakAcknowledgment to send.
         :param open: The Open the acknowledgment is for.
-        :param on_failure: Called without arguments if the server fails the acknowledgment.
+        :return: The SMB2HeaderResponse of the response, or None if the server failed the acknowledgment.
         """
-
-        def on_response(header):
-            status = header["status"].get_value()
-            if status != NtStatus.STATUS_SUCCESS:
-                log.warning("Server failed the %s with status 0x%08x", type(ack).__name__, status)
-                on_failure()
-
         tree = open.tree_connect
         request = self.send(ack, sid=tree.session.session_id, tid=tree.tree_connect_id)
-        request.on_response = on_response
+        try:
+            return self.receive(request)
+        except SMBResponseException as exc:
+            log.warning("Server failed the %s with status 0x%08x", type(ack).__name__, exc.status)
+            return None
 
-    def _process_oplock_break(self, notification):
+    def _process_oplock_break(self, notification: SMB2OplockBreakNotification) -> None:
         """
         Processes an Oplock Break Notification as per [MS-SMB2] 3.2.5.19.1. The library does not cache any data or
         handles for an open so there is nothing to flush or close and the break is acknowledged with the level the
@@ -1567,7 +1604,7 @@ class Connection:
         file_id = notification["file_id"].get_value()
         new_level = notification["oplock_level"].get_value()
 
-        open = next((open for open in self._iter_opens() if open.file_id == file_id), None)
+        open = self._find_open(file_id)
         if open is None:
             log.info("Received oplock break for unknown file id %s, nothing to acknowledge", file_id.hex())
             return
@@ -1598,14 +1635,17 @@ class Connection:
         ack = SMB2OplockBreakAcknowledgment()
         ack["file_id"] = file_id
         ack["oplock_level"] = new_level
-
-        def on_failure():
+        header = self._send_break_acknowledgment(ack, open)
+        if header is None:
             # [MS-SMB2] 3.2.5.19.3
             open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+            return
 
-        self._send_break_acknowledgment(ack, open, on_failure)
+        response = SMB2OplockBreakResponse()
+        response.unpack(header["data"].get_value())
+        log.debug("%s", response)
 
-    def _process_lease_break(self, notification):
+    def _process_lease_break(self, notification: SMB2LeaseBreakNotification) -> None:
         """
         Processes a Lease Break Notification as per [MS-SMB2] 3.2.5.19.2. The library does not cache any data for an
         open so there is nothing to flush and the break is acknowledged with the state the server requested.
@@ -1633,15 +1673,19 @@ class Connection:
         ack["lease_key"] = lease_key
         ack["lease_state"] = new_state
 
-        def on_failure():
-            # [MS-SMB2] 3.2.5.19.4
-            for lease_open in self._iter_opens():
-                if lease_open.lease_key == lease_key:
-                    lease_open.lease_state = LeaseState.SMB2_LEASE_NONE
-                    lease_open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
-
         # The notification has no SessionId or TreeId, the ack must be sent on those of an open with the lease.
-        self._send_break_acknowledgment(ack, lease_opens[0], on_failure)
+        header = self._send_break_acknowledgment(ack, lease_opens[0])
+        if header is None:
+            # [MS-SMB2] 3.2.5.19.4
+            for open in self._iter_opens():
+                if open.lease_key == lease_key:
+                    open.lease_state = LeaseState.SMB2_LEASE_NONE
+                    open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+            return
+
+        response = SMB2LeaseBreakResponse()
+        response.unpack(header["data"].get_value())
+        log.debug("%s", response)
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]
@@ -1896,6 +1940,57 @@ class Connection:
         return credit_charge
 
 
+class _UnsolicitedMessageDispatcher:
+    """
+    Processes the messages the server sends without a matching request on a thread of its own, one at a time in the
+    order they were received. The thread is only started with the first message, so a connection that never receives
+    one has no thread, and it exits once stop() is called and the messages already queued are processed.
+
+    :param name: The name of the thread.
+    :param process: Processes a message, called on the thread. An exception is logged and the next message processed.
+    """
+
+    def __init__(self, name: str, process: Callable[[SMB2HeaderResponse], None]) -> None:
+        self._name = name
+        self._process = process
+        self._queue: queue.Queue[SMB2HeaderResponse | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+    def put(self, header: SMB2HeaderResponse) -> None:
+        """
+        Queues a message to be processed, starting the thread on the first one. Only one thread may call put() and
+        stop().
+
+        :param header: The SMB2HeaderResponse of the message.
+        """
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+            self._thread.start()
+
+        self._queue.put(header)
+
+    def stop(self) -> None:
+        """Stops the thread once it has processed the messages already queued. No message can be put afterwards."""
+        self._queue.put(None)
+
+    def join(self, timeout: float) -> None:
+        """
+        Waits for the thread to exit, unless it was never started or this is called from the thread itself.
+
+        :param timeout: The maximum time in seconds to wait for.
+        """
+        thread = self._thread
+        if thread is not None and thread.ident != threading.get_ident():
+            thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        while (header := self._queue.get()) is not None:
+            try:
+                self._process(header)
+            except Exception:
+                log.exception("Failed to process unsolicited message from the server")
+
+
 class Request:
     def __init__(self, message, message_type, connection, session_id=None):
         """
@@ -1930,10 +2025,6 @@ class Request:
 
         # Cannot rely on the message values as it could be a related compound msg which does not set these values.
         self.session_id = session_id
-
-        # Set for requests nothing calls receive() for, like an oplock or lease break acknowledgment. The receive
-        # thread calls it with the final response header and drops the request from the outstanding requests.
-        self.on_response = None
 
         self._connection = connection
         self._message_type = message_type  # Used to rehydrate the message data in case it's needed again.
