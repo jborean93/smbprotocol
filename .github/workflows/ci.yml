@@ -39,7 +39,7 @@ jobs:
 
     # No cache for what gets published, so a poisoned cache cannot reach the
     # release.
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         enable-cache: false
 
@@ -93,7 +93,7 @@ jobs:
 
     # The tests run as root on Linux and macOS, the cache is left off so root
     # does not write files into it the runner user then cannot save or prune.
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         enable-cache: false
 
