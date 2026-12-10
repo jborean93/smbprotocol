@@ -171,7 +171,7 @@ def _connection_with_lease(mocker: MockerFixture, lease_key: bytes) -> tuple[_Mo
     """
     mocked = _mock_connection(mocker, _lease_break_response())
     lease_open = _lease_open(mocker, 1, 2)
-    lease = mocked.connection._leases.add(lease_open, lease_key, _RWH)
+    lease = mocked.connection._leases.add_by_key(lease_open, lease_key, _RWH)
     return mocked, lease, lease_open
 
 
@@ -1412,7 +1412,7 @@ class TestConnection:
 
     def test_process_lease_break_acknowledged(self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
         mocked, lease, lease_open = _connection_with_lease(mocker, b"\x11" * 16)
-        other_lease = mocked.connection._leases.add(_lease_open(mocker, 3, 4), b"\x22" * 16, _RWH)
+        other_lease = mocked.connection._leases.add_by_key(_lease_open(mocker, 3, 4), b"\x22" * 16, _RWH)
         new_state = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
         with caplog.at_level("DEBUG", logger="smbprotocol.connection"):
             mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=new_state)))
@@ -1435,7 +1435,7 @@ class TestConnection:
     ) -> None:
         mocked, lease, lease_open = _connection_with_lease(mocker, b"\x11" * 16)
         other_open = _lease_open(mocker, 3, 4)
-        mocked.connection._leases.add(other_open, b"\x11" * 16, _RWH)
+        mocked.connection._leases.add_by_key(other_open, b"\x11" * 16, _RWH)
         mocked.receive.side_effect = SMBResponseException(
             _response_header(Commands.SMB2_OPLOCK_BREAK, 1, status=NtStatus.STATUS_FILE_CLOSED)
         )
