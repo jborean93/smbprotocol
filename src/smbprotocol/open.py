@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
 from smbprotocol.create_contexts import (
@@ -1265,6 +1267,22 @@ class SMB2SetInfoResponse(Structure):
         super().__init__()
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OplockBreakInfo:
+    """
+    An oplock break the server sent for an open, passed to the on_oplock_break callback of Open.create().
+
+    :param current_level: The RequestedOplockLevel the open held before the break.
+    :param new_level: The RequestedOplockLevel the server broke the oplock to.
+    :param acknowledgment_required: Whether the server waits for the break to be acknowledged. A break from level II to
+        none is not acknowledged, [MS-SMB2] 3.2.5.19.1, the value the callback returns is ignored then.
+    """
+
+    current_level: int
+    new_level: int
+    acknowledgment_required: bool
+
+
 class Lease:
     """
     A lease on a file, [MS-SMB2] 3.2.1.5. Every open of a connection created with the same lease key shares it, its
@@ -1396,6 +1414,7 @@ class Open:
         self.tree_connect = tree
         self.connection = tree.session.connection
         self.oplock_level = None
+        self._on_oplock_break: Callable[[Open, OplockBreakInfo], int | None] | None = None
         self._lease: Lease | None = None
         self.durable = None
         self.file_name = name
@@ -1444,6 +1463,8 @@ class Open:
         create_contexts=None,
         oplock_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
         send=True,
+        *,
+        on_oplock_break: Callable[[Open, OplockBreakInfo], int | None] | None = None,
     ):
         """
         This will open the file based on the input parameters supplied. Any
@@ -1481,12 +1502,22 @@ class Open:
         :param oplock_level: The requested oplock level of the request.
         :param send: Whether to send the request in the same call or return the
             message to the caller and the unpack function
+        :param on_oplock_break: Called when the server breaks the oplock
+            granted to this open, with the open and an OplockBreakInfo. It is
+            called on the connection's dispatcher thread, where it can flush
+            what it cached and use the open, and returns the
+            RequestedOplockLevel to acknowledge the break with, or None for the
+            level the server requested. An exception, or a level the server
+            would not accept, is logged and the requested level is used. The
+            following breaks on the connection wait until it returns.
 
         :return: List of context response values or None if there are no
             context response values. If the context response value is not known
             to smbprotocol then the list value would be raw bytes otherwise
             it is a Structure defined in create_contexts.py
         """
+        self._on_oplock_break = on_oplock_break
+
         create = SMB2CreateRequest()
         create["requested_oplock_level"] = oplock_level
         create["impersonation_level"] = impersonation_level

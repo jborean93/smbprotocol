@@ -52,6 +52,7 @@ from smbprotocol.ioctl import SMB2IOCTLRequest
 from smbprotocol.open import (
     Lease,
     LeaseBreakFlags,
+    OplockBreakInfo,
     RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
@@ -197,6 +198,8 @@ def _connection_with_oplock_open(mocker: MockerFixture, oplock_level: int) -> tu
     oplock_open = mocker.MagicMock()
     oplock_open.file_id = b"\xff" * 16
     oplock_open.oplock_level = oplock_level
+    oplock_open._connected = True
+    oplock_open._on_oplock_break = None
     oplock_open.tree_connect.session.session_id = 1
     oplock_open.tree_connect.tree_connect_id = 2
 
@@ -1544,6 +1547,92 @@ class TestConnection:
         assert mocked.send.call_count == 0
         assert oplock_open.oplock_level == current_level
         assert "it is not a valid transition" in caplog.text
+
+    @pytest.mark.parametrize(
+        "returned, ack_level",
+        [
+            (None, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II),
+            (RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE),
+        ],
+        ids=["none-requested", "requested", "lower"],
+    )
+    def test_process_oplock_break_callback(self, mocker: MockerFixture, returned: int | None, ack_level: int) -> None:
+        mocked, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
+        callback = mocker.MagicMock(return_value=returned)
+        oplock_open._on_oplock_break = callback
+        mocked.connection._process_unsolicited(
+            _break_header(_oplock_break(new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II))
+        )
+
+        callback.assert_called_once_with(
+            oplock_open,
+            OplockBreakInfo(
+                current_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH,
+                new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+                acknowledgment_required=True,
+            ),
+        )
+        assert mocked.send.call_args[0][0]["oplock_level"].get_value() == ack_level
+        assert oplock_open.oplock_level == ack_level
+
+    @pytest.mark.parametrize(
+        "callback_kwargs, expected_log",
+        [
+            ({"side_effect": Exception("test")}, "on_oplock_break callback failed"),
+            # Higher than the level the server broke the oplock to.
+            ({"return_value": RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE}, "callback returned 8 for a break"),
+            ({"return_value": RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE}, "callback returned 255 for a break"),
+            ({"return_value": "invalid"}, "callback returned 'invalid' for a break"),
+        ],
+        ids=["raises", "higher", "not-accepted", "not-a-level"],
+    )
+    def test_process_oplock_break_callback_invalid(
+        self,
+        mocker: MockerFixture,
+        caplog: pytest.LogCaptureFixture,
+        callback_kwargs: dict[str, object],
+        expected_log: str,
+    ) -> None:
+        mocked, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
+        oplock_open._on_oplock_break = mocker.MagicMock(**callback_kwargs)
+        mocked.connection._process_unsolicited(
+            _break_header(_oplock_break(new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II))
+        )
+
+        # Acknowledged with the level the server requested.
+        assert mocked.send.call_args[0][0]["oplock_level"].get_value() == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II
+        assert expected_log in caplog.text
+
+    def test_process_oplock_break_callback_level_ii_to_none(self, mocker: MockerFixture) -> None:
+        mocked, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II)
+        callback = mocker.MagicMock(return_value=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II)
+        oplock_open._on_oplock_break = callback
+        mocked.connection._process_unsolicited(_break_header(_oplock_break()))
+
+        # Called so the user knows, the server expects no acknowledgment and the returned level is ignored.
+        callback.assert_called_once_with(
+            oplock_open,
+            OplockBreakInfo(
+                current_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+                new_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
+                acknowledgment_required=False,
+            ),
+        )
+        assert mocked.send.call_count == 0
+        assert oplock_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
+    def test_process_oplock_break_closed_by_callback(self, mocker: MockerFixture) -> None:
+        mocked, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
+
+        def close(open: MagicMock, info: OplockBreakInfo) -> None:
+            open._connected = False
+
+        oplock_open._on_oplock_break = close
+        mocked.connection._process_unsolicited(_break_header(_oplock_break()))
+
+        # Closing the open acknowledges the break.
+        assert mocked.send.call_count == 0
 
     def test_process_oplock_break_unknown_file(self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
         mocked, oplock_open = _connection_with_oplock_open(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)

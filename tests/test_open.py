@@ -2981,6 +2981,24 @@ class TestOpen:
         assert open.lease is None
         assert open.connection._leases._leases == {}
 
+    def test_create_stores_on_oplock_break(self, mocker: MockerFixture) -> None:
+        open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
+        open.connection.dialect = Dialects.SMB_3_1_1
+        callback = mocker.MagicMock()
+        open.create(
+            ImpersonationLevel.Impersonation,
+            FilePipePrinterAccessMask.GENERIC_READ,
+            FileAttributes.FILE_ATTRIBUTE_NORMAL,
+            ShareAccess.FILE_SHARE_READ,
+            CreateDisposition.FILE_OPEN,
+            CreateOptions.FILE_NON_DIRECTORY_FILE,
+            oplock_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH,
+            send=False,
+            on_oplock_break=callback,
+        )
+
+        assert open._on_oplock_break is callback
+
     def test_close_response_releases_lease(self, mocker: MockerFixture) -> None:
         open, receive = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, [])
         open._lease = open.connection._leases.add(open, b"\x11" * 16, LeaseState.SMB2_LEASE_READ_CACHING)

@@ -41,6 +41,7 @@ from smbprotocol.header import (
 from smbprotocol.open import (
     LeaseBreakFlags,
     Open,
+    OplockBreakInfo,
     RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
@@ -66,9 +67,10 @@ from smbprotocol.transport import Tcp
 
 log = logging.getLogger(__name__)
 
-# The oplock breaks the client acknowledges, by current level and the new levels it can be broken to, [MS-SMB2]
-# 3.2.5.19.1. A break from level II to none is not acknowledged.
-_ACKNOWLEDGED_OPLOCK_BREAKS = {
+# The levels the server accepts in the acknowledgment of an oplock break, by the level of the open before the break,
+# [MS-SMB2] 3.3.5.22.1. They are also the levels a break that is acknowledged can be to, 3.2.5.19.1, as a break from
+# level II can only be to none and is not acknowledged.
+_OPLOCK_ACKNOWLEDGMENT_LEVELS = {
     RequestedOplockLevel.SMB2_OPLOCK_LEVEL_EXCLUSIVE: (
         RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
         RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
@@ -1591,8 +1593,8 @@ class Connection:
     def _process_oplock_break(self, notification: SMB2OplockBreakNotification) -> None:
         """
         Processes an Oplock Break Notification as per [MS-SMB2] 3.2.5.19.1. The library does not cache any data or
-        handles for an open so there is nothing to flush or close and the break is acknowledged with the level the
-        server requested.
+        handles for an open, the on_oplock_break callback given to Open.create() is called for the user to flush what
+        it cached and choose the level to acknowledge the break with.
 
         :param notification: The SMB2OplockBreakNotification received from the server.
         """
@@ -1613,9 +1615,11 @@ class Connection:
         ):
             log.info("Received oplock break for %s from level II to none", file_id.hex())
             open.oplock_level = new_level
+            info = OplockBreakInfo(current_level=current_level, new_level=new_level, acknowledgment_required=False)
+            self._call_on_oplock_break(open, info)
             return
 
-        if new_level not in _ACKNOWLEDGED_OPLOCK_BREAKS.get(current_level, ()):
+        if new_level not in _OPLOCK_ACKNOWLEDGMENT_LEVELS.get(current_level, ()):
             log.warning(
                 "Ignoring oplock break for %s from level %d to %d, it is not a valid transition",
                 file_id.hex(),
@@ -1624,12 +1628,20 @@ class Connection:
             )
             return
 
-        log.info("Acknowledging oplock break for %s from level %d to %d", file_id.hex(), current_level, new_level)
-        open.oplock_level = new_level
+        info = OplockBreakInfo(current_level=current_level, new_level=new_level, acknowledgment_required=True)
+        ack_level = self._call_on_oplock_break(open, info)
+
+        # Closing the open is an implicit acknowledgment of the break.
+        if not open._connected:
+            log.info("Open %s was closed during the oplock break, nothing to acknowledge", file_id.hex())
+            return
+
+        log.info("Acknowledging oplock break for %s from level %d to %d", file_id.hex(), current_level, ack_level)
+        open.oplock_level = ack_level
 
         ack = SMB2OplockBreakAcknowledgment()
         ack["file_id"] = file_id
-        ack["oplock_level"] = new_level
+        ack["oplock_level"] = ack_level
         header = self._send_break_acknowledgment(ack, open)
         if header is None:
             # [MS-SMB2] 3.2.5.19.3
@@ -1639,6 +1651,41 @@ class Connection:
         response = SMB2OplockBreakResponse()
         response.unpack(header["data"].get_value())
         log.debug("%s", response)
+
+    def _call_on_oplock_break(self, open: Open, info: OplockBreakInfo) -> int:
+        """
+        Calls the on_oplock_break callback given to Open.create(), if any.
+
+        :param open: The Open whose oplock was broken.
+        :param info: The OplockBreakInfo of the break.
+        :return: The level to acknowledge the break with, the level the server requested unless the callback returned
+            another level the server accepts, [MS-SMB2] 3.3.5.22.1.
+        """
+        callback = open._on_oplock_break
+        if callback is None:
+            return info.new_level
+
+        try:
+            level = callback(open, info)
+        except Exception:
+            log.exception("on_oplock_break callback failed, acknowledging with the level the server requested")
+            return info.new_level
+
+        if level is None or not info.acknowledgment_required:
+            return info.new_level
+
+        # Checking the membership first also rejects a value that cannot be compared to a level.
+        if level not in _OPLOCK_ACKNOWLEDGMENT_LEVELS.get(info.current_level, ()) or level > info.new_level:
+            log.warning(
+                "on_oplock_break callback returned %r for a break from level %d to %d, acknowledging with the level "
+                "the server requested",
+                level,
+                info.current_level,
+                info.new_level,
+            )
+            return info.new_level
+
+        return level
 
     def _process_lease_break(self, notification: SMB2LeaseBreakNotification) -> None:
         """
