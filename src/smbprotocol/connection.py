@@ -24,7 +24,6 @@ from cryptography.hazmat.primitives.ciphers import aead, algorithms
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
 from smbprotocol._text import to_text
-from smbprotocol.create_contexts import LeaseState
 from smbprotocol.exceptions import (
     SMB2SymbolicLinkErrorResponse,
     SMBConnectionClosed,
@@ -49,6 +48,7 @@ from smbprotocol.open import (
     SMB2OplockBreakAcknowledgment,
     SMB2OplockBreakNotification,
     SMB2OplockBreakResponse,
+    _LeaseTable,
 )
 from smbprotocol.structure import (
     BytesField,
@@ -878,6 +878,9 @@ class Connection:
         # The thread that will handle message processing.
         self._t_worker = None
 
+        # The leases held by the opens of this connection.
+        self._leases = _LeaseTable()
+
         # Processes the messages the server sends without a matching request, like oplock and lease breaks.
         self._unsolicited_dispatcher = _UnsolicitedMessageDispatcher(
             f"msg_dispatcher-{self.server_name}:{self.port}", self._process_unsolicited
@@ -1552,14 +1555,6 @@ class Connection:
         else:
             log.warning("Discarding SMB2 OPLOCK_BREAK notification with unknown structure size %d", structure_size)
 
-    def _iter_opens(self) -> t.Iterator[Open]:
-        """
-        Yields every open across all the sessions of this connection. The tables are copied first as the thread
-        that owns an open can add or remove entries while this runs on the break dispatcher thread.
-        """
-        for session in list(self.session_table.values()):
-            yield from list(session.open_table.values())
-
     def _find_open(self, file_id: bytes) -> Open | None:
         """
         Finds the open with the file id across all the sessions of this connection.
@@ -1655,17 +1650,16 @@ class Connection:
         lease_key = notification["lease_key"].get_value()
         new_state = notification["new_lease_state"].get_value()
 
-        lease_opens = [open for open in self._iter_opens() if open.lease_key == lease_key]
-        for open in lease_opens:
-            open.lease_state = new_state
+        broken = self._leases.break_lease(lease_key, new_state)
+        if broken is None:
+            # Closing every open of the lease, which makes the connection forget it, is an implicit acknowledgment.
+            log.info("Received lease break for unknown lease %s, nothing to acknowledge", lease_key.hex())
+            return
+
+        lease, ack_open = broken
 
         if not notification["flags"].has_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED):
             log.info("Received lease break for %s to state %d", lease_key.hex(), new_state)
-            return
-
-        # Closing every open of the lease is an implicit acknowledgment of the break.
-        if not lease_opens:
-            log.info("Received lease break for %s with no remaining opens, nothing to acknowledge", lease_key.hex())
             return
 
         log.info("Acknowledging lease break for %s to state %d", lease_key.hex(), new_state)
@@ -1673,14 +1667,9 @@ class Connection:
         ack["lease_key"] = lease_key
         ack["lease_state"] = new_state
 
-        # The notification has no SessionId or TreeId, the ack must be sent on those of an open with the lease.
-        header = self._send_break_acknowledgment(ack, lease_opens[0])
+        header = self._send_break_acknowledgment(ack, ack_open)
         if header is None:
-            # [MS-SMB2] 3.2.5.19.4
-            for open in self._iter_opens():
-                if open.lease_key == lease_key:
-                    open.lease_state = LeaseState.SMB2_LEASE_NONE
-                    open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+            self._leases.acknowledgment_failed(lease)
             return
 
         response = SMB2LeaseBreakResponse()

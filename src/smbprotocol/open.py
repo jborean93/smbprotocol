@@ -1,7 +1,10 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
 import logging
+import threading
 from collections import OrderedDict
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
@@ -1262,6 +1265,105 @@ class SMB2SetInfoResponse(Structure):
         super().__init__()
 
 
+class Lease:
+    """
+    A lease on a file, [MS-SMB2] 3.2.1.5. Every open of a connection created with the same lease key shares it, its
+    state is the caching the server granted to all of them.
+
+    :param key: The LeaseKey identifying the lease.
+    """
+
+    def __init__(self, key: bytes) -> None:
+        self._key = key
+        # Only changed by the _LeaseTable of the connection, under its lock.
+        self._state: int = LeaseState.SMB2_LEASE_NONE
+        self._opens: list[Open] = []
+
+    @property
+    def key(self) -> bytes:
+        """The LeaseKey identifying the lease."""
+        return self._key
+
+    @property
+    def state(self) -> int:
+        """The LeaseState the server granted, or broke the lease to."""
+        return self._state
+
+
+class _LeaseTable:
+    """
+    The leases held by the opens of a connection by lease key, as a lease break only identifies the lease by its key,
+    [MS-SMB2] 3.2.5.19.2. The threads creating and closing opens and the dispatcher thread processing breaks all use
+    it, so the table and the state and opens of its leases are only changed here, under its lock.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._leases: dict[bytes, Lease] = {}
+
+    def add(self, open: Open, key: bytes, state: int) -> Lease:
+        """
+        Adds an open the server granted a lease to, to the lease with that key. The lease is created if no other open
+        holds it.
+
+        :param open: The Open the lease was granted to.
+        :param key: The LeaseKey of the lease.
+        :param state: The LeaseState the server granted.
+        :return: The Lease the open holds.
+        """
+        with self._lock:
+            lease = self._leases.get(key)
+            if lease is None:
+                lease = self._leases[key] = Lease(key)
+
+            lease._state = state
+            lease._opens.append(open)
+
+        return lease
+
+    def remove(self, open: Open, lease: Lease) -> None:
+        """
+        Removes a closed open from its lease. The lease is forgotten once none of its opens remains, like the server
+        does.
+
+        :param open: The Open that was closed.
+        :param lease: The Lease the open held.
+        """
+        with self._lock:
+            lease._opens.remove(open)
+            if not lease._opens:
+                del self._leases[lease.key]
+
+    def break_lease(self, key: bytes, new_state: int) -> tuple[Lease, Open] | None:
+        """
+        Sets the state the server broke a lease to.
+
+        :param key: The LeaseKey of the lease.
+        :param new_state: The LeaseState the lease was broken to.
+        :return: The Lease and the Open to acknowledge the break on, as the notification has no SessionId or TreeId,
+            or None if no open holds the lease.
+        """
+        with self._lock:
+            lease = self._leases.get(key)
+            if lease is None:
+                return None
+
+            lease._state = new_state
+            return lease, lease._opens[0]
+
+    def acknowledgment_failed(self, lease: Lease) -> None:
+        """
+        Drops the lease and the oplock level of its opens to none after the server failed the acknowledgment of a break,
+        [MS-SMB2] 3.2.5.19.4.
+
+        :param lease: The Lease whose break acknowledgment failed.
+        """
+        with self._lock:
+            lease._state = LeaseState.SMB2_LEASE_NONE
+            for open in lease._opens:
+                open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+
+
 class Open:
     # MS-SMB2 3.2.4.1.4 ChainedFileId: 0xFF * 16 signals "use the Open
     # from the most recent CREATE in this related-compound chain".
@@ -1294,8 +1396,7 @@ class Open:
         self.tree_connect = tree
         self.connection = tree.session.connection
         self.oplock_level = None
-        self.lease_key = None
-        self.lease_state = None
+        self._lease: Lease | None = None
         self.durable = None
         self.file_name = name
         self.resilient_handle = None
@@ -1326,6 +1427,11 @@ class Open:
     @property
     def connected(self):
         return self._connected
+
+    @property
+    def lease(self) -> Lease | None:
+        """The lease the server granted to the open, None if it granted none or the open is closed."""
+        return self._lease
 
     def create(
         self,
@@ -1456,14 +1562,16 @@ class Open:
             for context in create_response["buffer"].get_value():
                 create_contexts_response.append(context.get_context_data())
 
-        # Lease breaks only identify the lease by its key so it is needed to find this open again, [MS-SMB2] 3.2.5.19.2.
-        self.lease_key = None
-        self.lease_state = None
+        # Lease breaks only identify the lease by its key so the connection keeps track of the opens holding each
+        # lease, [MS-SMB2] 3.2.5.19.2. An Open created again without being closed no longer holds the lease of its
+        # previous handle.
+        self._release_lease()
         if self.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE:
             for context in create_contexts_response or []:
                 if isinstance(context, (SMB2CreateResponseLease, SMB2CreateResponseLeaseV2)):
-                    self.lease_key = context["lease_key"].get_value()
-                    self.lease_state = context["lease_state"].get_value()
+                    self._lease = self.connection._leases.add(
+                        self, context["lease_key"].get_value(), context["lease_state"].get_value()
+                    )
                     break
 
         return create_contexts_response
@@ -1792,6 +1900,13 @@ class Open:
             # file_id may be unregistered (unsent compound) or already removed by a prior close
             self._connected = False
             self.tree_connect.session.open_table.pop(self.file_id, None)
+            self._release_lease()
+
+    def _release_lease(self) -> None:
+        """Removes the open from the lease it holds, if any."""
+        if self._lease is not None:
+            self.connection._leases.remove(self, self._lease)
+            self._lease = None
 
     def lock(self, locks, lsn=0, lsi=0, wait=True, send=True):
         """

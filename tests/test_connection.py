@@ -50,6 +50,7 @@ from smbprotocol.header import (
 )
 from smbprotocol.ioctl import SMB2IOCTLRequest
 from smbprotocol.open import (
+    Lease,
     LeaseBreakFlags,
     RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
@@ -150,32 +151,27 @@ def _lease_break_response() -> SMB2HeaderResponse:
     return _response_header(Commands.SMB2_OPLOCK_BREAK, 1, data=response.pack())
 
 
-def _connection_with_lease_open(
-    mocker: MockerFixture, lease_key: bytes
-) -> tuple[_MockedConnection, MagicMock, MagicMock]:
+_RWH = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING
+
+
+def _lease_open(mocker: MockerFixture, session_id: int, tree_connect_id: int) -> MagicMock:
+    """Returns an Open-shaped mock granted a lease on the session and tree connect."""
+    open = mocker.MagicMock()
+    open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE
+    open.tree_connect.session.session_id = session_id
+    open.tree_connect.tree_connect_id = tree_connect_id
+    return open
+
+
+def _connection_with_lease(mocker: MockerFixture, lease_key: bytes) -> tuple[_MockedConnection, Lease, MagicMock]:
     """
-    Returns a mocked Connection with one session that has an open holding the lease and one open without a lease,
+    Returns a mocked Connection with an open holding an RWH lease with the key, on session 1 and tree connect 2.
     receive() returns a successful lease break response.
     """
     mocked = _mock_connection(mocker, _lease_break_response())
-
-    lease_open = mocker.MagicMock()
-    lease_open.lease_key = lease_key
-    lease_open.lease_state = (
-        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING
-    )
-    lease_open.oplock_level = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE
-    lease_open.tree_connect.session.session_id = 1
-    lease_open.tree_connect.tree_connect_id = 2
-
-    other_open = mocker.MagicMock()
-    other_open.lease_key = None
-    other_open.lease_state = None
-
-    session = mocker.MagicMock()
-    session.open_table = {b"\x01" * 16: other_open, b"\x02" * 16: lease_open}
-    mocked.connection.session_table[1] = session
-    return mocked, lease_open, other_open
+    lease_open = _lease_open(mocker, 1, 2)
+    lease = mocked.connection._leases.add(lease_open, lease_key, _RWH)
+    return mocked, lease, lease_open
 
 
 def _oplock_break(new_level: int = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE) -> bytes:
@@ -1342,7 +1338,7 @@ class TestConnection:
     @pytest.mark.parametrize(
         "data, expected_log",
         [
-            (_lease_break(), "with no remaining opens, nothing to acknowledge"),
+            (_lease_break(), "for unknown lease 11111111111111111111111111111111, nothing to acknowledge"),
             (_oplock_break(), "for unknown file id ffffffffffffffffffffffffffffffff, nothing to acknowledge"),
         ],
         ids=["lease", "oplock"],
@@ -1412,7 +1408,8 @@ class TestConnection:
         assert mock_process_break.call_count == 1
 
     def test_process_lease_break_acknowledged(self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
-        mocked, lease_open, other_open = _connection_with_lease_open(mocker, b"\x11" * 16)
+        mocked, lease, lease_open = _connection_with_lease(mocker, b"\x11" * 16)
+        other_lease = mocked.connection._leases.add(_lease_open(mocker, 3, 4), b"\x22" * 16, _RWH)
         new_state = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
         with caplog.at_level("DEBUG", logger="smbprotocol.connection"):
             mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=new_state)))
@@ -1426,14 +1423,16 @@ class TestConnection:
         mocked.receive.assert_called_once_with(mocked.send.return_value)
         assert "SMB2LeaseBreakResponse:" in caplog.text
 
-        assert lease_open.lease_state == new_state
+        assert lease.state == new_state
         assert lease_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE
-        assert other_open.lease_state is None
+        assert other_lease.state == _RWH
 
     def test_process_lease_break_acknowledgment_failed(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ) -> None:
-        mocked, lease_open, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        mocked, lease, lease_open = _connection_with_lease(mocker, b"\x11" * 16)
+        other_open = _lease_open(mocker, 3, 4)
+        mocked.connection._leases.add(other_open, b"\x11" * 16, _RWH)
         mocked.receive.side_effect = SMBResponseException(
             _response_header(Commands.SMB2_OPLOCK_BREAK, 1, status=NtStatus.STATUS_FILE_CLOSED)
         )
@@ -1441,33 +1440,31 @@ class TestConnection:
             _break_header(_lease_break(new_state=LeaseState.SMB2_LEASE_READ_CACHING))
         )
 
-        # [MS-SMB2] 3.2.5.19.4
-        assert lease_open.lease_state == LeaseState.SMB2_LEASE_NONE
+        # Sent on the first open of the lease, the failure applies to all of them, [MS-SMB2] 3.2.5.19.4.
+        assert mocked.send.call_args[1] == {"sid": 1, "tid": 2}
+        assert lease.state == LeaseState.SMB2_LEASE_NONE
         assert lease_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+        assert other_open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
         assert "Server failed the SMB2LeaseBreakAcknowledgment with status 0xc0000128" in caplog.text
 
     def test_process_lease_break_no_ack_required(self, mocker: MockerFixture) -> None:
-        mocked, lease_open, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        mocked, lease, _ = _connection_with_lease(mocker, b"\x11" * 16)
         mocked.connection._process_unsolicited(_break_header(_lease_break(ack_required=False)))
 
         assert mocked.send.call_count == 0
-        assert lease_open.lease_state == LeaseState.SMB2_LEASE_NONE
+        assert lease.state == LeaseState.SMB2_LEASE_NONE
 
     def test_process_lease_break_unknown_lease(self, mocker: MockerFixture) -> None:
-        mocked, lease_open, _ = _connection_with_lease_open(mocker, b"\x22" * 16)
+        mocked, lease, _ = _connection_with_lease(mocker, b"\x22" * 16)
         mocked.connection._process_unsolicited(_break_header(_lease_break()))
 
         assert mocked.send.call_count == 0
-        assert lease_open.lease_state == (
-            LeaseState.SMB2_LEASE_READ_CACHING
-            | LeaseState.SMB2_LEASE_HANDLE_CACHING
-            | LeaseState.SMB2_LEASE_WRITE_CACHING
-        )
+        assert lease.state == _RWH
 
     def test_message_worker_lease_break_send_failure(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ) -> None:
-        mocked, _, _ = _connection_with_lease_open(mocker, b"\x11" * 16)
+        mocked, _, _ = _connection_with_lease(mocker, b"\x11" * 16)
         mocked.send.side_effect = SMBException("Request requires 1 credits but only 0 credits are available")
         mocked.transport.recv.side_effect = (
             _unsolicited_message(Commands.SMB2_OPLOCK_BREAK, _lease_break()),
