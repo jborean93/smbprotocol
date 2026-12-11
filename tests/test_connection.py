@@ -36,11 +36,14 @@ from smbprotocol.connection import (
 from smbprotocol.create_contexts import LeaseState
 from smbprotocol.exceptions import (
     NtStatus,
+    SMB2ErrorContextResponse,
     SMB2ErrorResponse,
+    SMB2SymbolicLinkErrorResponse,
     SMBConnectionClosed,
     SMBException,
     SMBResponseException,
     StoppedOnSymlink,
+    SymbolicLinkErrorFlags,
 )
 from smbprotocol.header import (
     Commands,
@@ -55,6 +58,7 @@ from smbprotocol.open import (
     LeaseBreakInfo,
     OplockBreakInfo,
     RequestedOplockLevel,
+    SMB2CreateRequest,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
     SMB2LeaseBreakResponse,
@@ -95,6 +99,14 @@ def _response_header(
     header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SERVER_TO_REDIR)
     header["message_id"] = message_id
     header["data"] = data
+    return header
+
+
+def _request_header(command: int, message_id: int) -> SMB2HeaderRequest:
+    """Builds the header of a request with the message id."""
+    header = SMB2HeaderRequest()
+    header["command"] = command
+    header["message_id"] = message_id
     return header
 
 
@@ -1791,6 +1803,99 @@ class TestConnection:
         assert connection._t_exc is None
         assert request.response_event.is_set()
         assert request.response["message_id"].get_value() == 1
+
+    @pytest.mark.parametrize(
+        "status, called",
+        [
+            (NtStatus.STATUS_SUCCESS, True),
+            (NtStatus.STATUS_PENDING, False),
+            (NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, False),
+        ],
+        ids=["success", "pending", "error"],
+    )
+    def test_message_worker_on_response(self, mocker: MockerFixture, status: int, called: bool) -> None:
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        request = Request(_request_header(Commands.SMB2_ECHO, 1), SMB2Echo, connection)
+        response_event_set: list[bool] = []
+        request._on_response = lambda header: response_event_set.append(request.response_event.is_set())
+        connection.outstanding_requests[1] = request
+
+        mock_transport = mocker.patch.object(connection, "transport")
+        mock_transport.recv.side_effect = (_response_header(Commands.SMB2_ECHO, 1, status).pack(), b"")
+        _run_receive_thread(connection)
+
+        # Only run on a successful response, before the thread waiting for it is woken up.
+        assert response_event_set == ([False] if called else [])
+        assert request.response_event.is_set()
+
+    def test_message_worker_on_response_failure(self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        request = Request(_request_header(Commands.SMB2_ECHO, 1), SMB2Echo, connection)
+        request._on_response = mocker.MagicMock(side_effect=Exception("test"))
+        connection.outstanding_requests[1] = request
+
+        mock_transport = mocker.patch.object(connection, "transport")
+        mock_transport.recv.side_effect = (_response_header(Commands.SMB2_ECHO, 1).pack(), b"")
+        _run_receive_thread(connection)
+
+        assert connection._t_exc is None
+        assert request.response_event.is_set()
+        assert "Failed to process the response to message 1" in caplog.text
+
+    def test_send_on_response_from_message(self, mocker: MockerFixture) -> None:
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        mocker.patch.object(connection, "transport")
+        on_response = mocker.MagicMock()
+        create = SMB2CreateRequest()
+        create["buffer_path"] = "file.txt".encode("utf-16-le")
+        create._on_response = on_response
+
+        create_request, echo_request = connection.send_compound([create, SMB2Echo()], None, None)
+
+        assert create_request._on_response is on_response
+        assert echo_request._on_response is None
+
+    def test_stopped_on_symlink_keeps_on_response(self, mocker: MockerFixture) -> None:
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        connection.dialect = Dialects.SMB_3_1_1
+        mocker.patch.object(connection, "transport")
+        tree = mocker.MagicMock()
+        tree.share_name = r"\\server\share"
+        tree.session.connection = connection
+        tree.session.session_id = 1
+        tree.session.tree_connect_table = {2: tree}
+        connection.session_table[1] = tree.session
+
+        create = SMB2CreateRequest()
+        create["buffer_path"] = "link.txt".encode("utf-16-le")
+        request_header = _request_header(Commands.SMB2_CREATE, 1)
+        request_header["tree_id"] = 2
+        request_header["data"] = create.pack()
+        request = Request(request_header, SMB2CreateRequest, connection, session_id=1)
+        on_response = mocker.MagicMock()
+        request._on_response = on_response
+        connection.outstanding_requests[1] = request
+
+        link = SMB2SymbolicLinkErrorResponse()
+        link["flags"] = SymbolicLinkErrorFlags.SYMLINK_FLAG_RELATIVE
+        link.set_name("target.txt", "target.txt")
+        error_context = SMB2ErrorContextResponse()
+        error_context["error_context_data"] = link
+        error = SMB2ErrorResponse()
+        error["error_data"] = [error_context]
+        request.response = _response_header(
+            Commands.SMB2_CREATE, 1, NtStatus.STATUS_STOPPED_ON_SYMLINK, data=error.pack()
+        )
+        request.response_event.set()
+
+        send_compound = mocker.patch.object(connection, "send_compound", side_effect=Exception("sent"))
+        with pytest.raises(Exception, match="sent"):
+            connection.receive(request)
+
+        # The CREATE sent again to the link target registers the caller's open, not the one receive() creates for it.
+        new_create = send_compound.call_args.args[0][0]
+        assert new_create["buffer_path"].get_value() == "target.txt".encode("utf-16-le")
+        assert new_create._on_response is on_response
 
     def test_message_worker_unsolicited_unknown_command(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture

@@ -46,6 +46,7 @@ from smbprotocol.open import (
     Open,
     OplockBreakInfo,
     RequestedOplockLevel,
+    SMB2CreateRequest,
     SMB2LeaseBreakAcknowledgment,
     SMB2LeaseBreakNotification,
     SMB2LeaseBreakResponse,
@@ -1164,6 +1165,8 @@ class Connection:
                         create_contexts=old_create["buffer_contexts"].get_value(),
                         send=False,
                     )[0]
+                    # The open is the one the caller created, not new_open.
+                    create_req._on_response = request._on_response
 
                     # Now add all the related requests (if any) to send as a compound request.
                     new_msgs = [create_req] + [r.get_message_data() for r in related_requests]
@@ -1374,6 +1377,8 @@ class Connection:
                 request = self.outstanding_requests[header["message_id"].get_value()]
             else:
                 request = Request(header, type(message), self, session_id=session_id)
+                if isinstance(message, SMB2CreateRequest):
+                    request._on_response = message._on_response
                 self.outstanding_requests[header["message_id"].get_value()] = request
 
             # Make sure the preauth integrity values are updated for a negotiate or session setup message.
@@ -1490,6 +1495,12 @@ class Connection:
 
                     elif command == Commands.SMB2_SESSION_SETUP and status == NtStatus.STATUS_MORE_PROCESSING_REQUIRED:
                         self.preauth_integrity_session_hash_value[message_id].append(b_header)
+
+                    if request._on_response is not None and status == NtStatus.STATUS_SUCCESS:
+                        try:
+                            request._on_response(header)
+                        except Exception:
+                            log.exception("Failed to process the response to message %d", message_id)
 
                     with request.response_event_lock:
                         if header["flags"].has_flag(Smb2Flags.SMB2_FLAGS_ASYNC_COMMAND):
@@ -2127,6 +2138,10 @@ class Request:
 
         self._connection = connection
         self._message_type = message_type  # Used to rehydrate the message data in case it's needed again.
+
+        # Set from the message by _send(). Run by the receive thread on the successful response before the thread
+        # waiting for it is woken up, e.g. to register an open before a break following its CREATE response arrives.
+        self._on_response: Callable[[SMB2HeaderResponse], None] | None = None
 
     def cancel(self):
         if self.cancelled is True:

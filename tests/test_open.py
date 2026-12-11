@@ -44,6 +44,7 @@ from smbprotocol.file_info import (
     FileNamesInformation,
     FileStandardInformation,
 )
+from smbprotocol.header import Commands, SMB2HeaderResponse
 from smbprotocol.open import (
     CloseFlags,
     CreateAction,
@@ -1934,10 +1935,10 @@ class TestOpen:
             assert time.monotonic() - start < _BREAK_ACK_MAX_WAIT
             assert not open_a.lease.state & LeaseState.SMB2_LEASE_WRITE_CACHING
 
-            # The write breaks the read caching, the server queues that before answering A's read below.
+            # The write breaks the read caching without waiting for an acknowledgment.
             open_b.write(b"x", 0)
             assert open_a.read(0, 4) == b"xata"
-            assert open_a.lease.state == LeaseState.SMB2_LEASE_NONE
+            assert _wait_for(lambda: open_a.lease.state == LeaseState.SMB2_LEASE_NONE)
 
             assert connection_a._t_exc is None
             _assert_acknowledgments_completed(connection_a)
@@ -1968,10 +1969,67 @@ class TestOpen:
                 RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
             )
 
-            # Writing breaks a level II oplock to none, the server queues that before answering A's read below.
+            # Writing breaks a level II oplock to none without waiting for an acknowledgment.
             open_b.write(b"x", 0)
             assert open_a.read(0, 4) == b"xata"
-            assert open_a.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE
+            assert _wait_for(lambda: open_a.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE)
+
+            assert connection_a._t_exc is None
+            _assert_acknowledgments_completed(connection_a)
+
+            open_b.close()
+            open_a.close()
+        finally:
+            connection_b.disconnect(True)
+            connection_a.disconnect(True)
+
+    @pytest.mark.parametrize("oplock", [False, True], ids=["lease", "oplock"])
+    def test_break_right_after_create_response(self, smb_real, monkeypatch, oplock):
+        connection_a, tree_a = _connect_tree(smb_real, False)
+        connection_b, tree_b = _connect_tree(smb_real, False)
+        try:
+            open_a = Open(tree_a, "file-create-break.txt")
+            open_b = Open(tree_b, "file-create-break.txt")
+            b_duration = []
+            receive = connection_a.receive
+
+            def receive_then_open_b(request, *args, **kwargs):
+                response = receive(request, *args, **kwargs)
+                # B's open breaks A's lease or oplock before A's calling thread processed the CREATE response.
+                if request.message["command"].get_value() == Commands.SMB2_CREATE and not b_duration:
+                    start = time.monotonic()
+                    _create_shared(open_b, CreateDisposition.FILE_OPEN, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE)
+                    b_duration.append(time.monotonic() - start)
+                return response
+
+            monkeypatch.setattr(connection_a, "receive", receive_then_open_b)
+            if oplock:
+                _create_shared(
+                    open_a, CreateDisposition.FILE_OVERWRITE_IF, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
+                )
+            else:
+                _create_shared(
+                    open_a,
+                    CreateDisposition.FILE_OVERWRITE_IF,
+                    RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE,
+                    lease=Lease(
+                        LeaseState.SMB2_LEASE_READ_CACHING
+                        | LeaseState.SMB2_LEASE_HANDLE_CACHING
+                        | LeaseState.SMB2_LEASE_WRITE_CACHING
+                    ),
+                )
+            monkeypatch.undo()
+
+            # The break was acknowledged although it arrived before Open.create() returned.
+            assert b_duration[0] < _BREAK_ACK_MAX_WAIT
+            if oplock:
+                assert open_a.oplock_level in (
+                    RequestedOplockLevel.SMB2_OPLOCK_LEVEL_II,
+                    RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
+                )
+            else:
+                assert open_a.lease is not None
+                assert not open_a.lease.state & LeaseState.SMB2_LEASE_WRITE_CACHING
 
             assert connection_a._t_exc is None
             _assert_acknowledgments_completed(connection_a)
@@ -2951,7 +3009,7 @@ class TestOpen:
         assert not closing_open._connected
 
     @pytest.mark.parametrize("lease_version", ["v1", "v2"])
-    def test_create_response_records_lease(self, mocker: MockerFixture, lease_version: str) -> None:
+    def test_register_create_response_lease(self, mocker: MockerFixture, lease_version: str) -> None:
         lease_response: SMB2CreateResponseLease | SMB2CreateResponseLeaseV2 = (
             SMB2CreateResponseLease() if lease_version == "v1" else SMB2CreateResponseLeaseV2()
         )
@@ -2960,8 +3018,10 @@ class TestOpen:
         if lease_version == "v2":
             lease_response["parent_lease_key"] = b"\x00" * 16
 
-        open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE, [lease_response])
-        open._create_response(mocker.MagicMock())
+        open, receive = _open_with_create_response(
+            mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE, [lease_response]
+        )
+        open._register_create_response(receive.return_value, lease=None)
 
         assert open.lease is not None
         assert open.lease.key == b"\x11" * 16
@@ -2969,21 +3029,50 @@ class TestOpen:
         assert open.connection._leases._leases == {b"\x11" * 16: open.lease}
         assert open.lease._opens == [open]
 
-    def test_create_response_no_lease(self, mocker: MockerFixture) -> None:
-        open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
-        open._create_response(mocker.MagicMock())
+    def test_register_create_response_no_lease(self, mocker: MockerFixture) -> None:
+        open, receive = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
+        open._register_create_response(receive.return_value, lease=None)
 
         assert open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
         assert open.lease is None
         assert open.connection._leases._leases == {}
 
-    def test_create_response_releases_previous_lease(self, mocker: MockerFixture) -> None:
-        open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, [])
+    def test_register_create_response_releases_previous_lease(self, mocker: MockerFixture) -> None:
+        open, receive = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE, [])
         open._lease = open.connection._leases.add_by_key(open, b"\x11" * 16, LeaseState.SMB2_LEASE_READ_CACHING)
-        open._create_response(mocker.MagicMock())
+        open._register_create_response(receive.return_value, lease=None)
 
         assert open.lease is None
         assert open.connection._leases._leases == {}
+
+    def test_create_registers_open_from_response(self, mocker: MockerFixture) -> None:
+        open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
+        open.connection.dialect = Dialects.SMB_3_1_1
+        create, response_func = open.create(
+            ImpersonationLevel.Impersonation,
+            FilePipePrinterAccessMask.GENERIC_READ,
+            FileAttributes.FILE_ATTRIBUTE_NORMAL,
+            ShareAccess.FILE_SHARE_READ,
+            CreateDisposition.FILE_OPEN,
+            CreateOptions.FILE_NON_DIRECTORY_FILE,
+            oplock_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH,
+            send=False,
+        )
+
+        # send=False returns the same response function as before the hook was added.
+        assert response_func == open._create_response
+        assert open.tree_connect.session.open_table == {}
+
+        # The receive thread registers the open before the response function runs.
+        _receive_create_response(open, create)
+        assert open._connected
+        assert open.file_id == b"\xff" * 16
+        assert open.tree_connect.session.open_table == {b"\xff" * 16: open}
+        assert open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
+
+        response_func(mocker.MagicMock())
+        assert open.create_action == CreateAction.FILE_OPENED
+        assert open.tree_connect.session.open_table == {b"\xff" * 16: open}
 
     def test_create_stores_on_oplock_break(self, mocker: MockerFixture) -> None:
         open, _ = _open_with_create_response(mocker, RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH, [])
@@ -3223,10 +3312,11 @@ class TestLease:
         open = _open_for_lease(mocker, contexts=[lease_response])
         other_open = Open(open.tree_connect, "file.txt")
 
-        # The function returned with send=False passes the Lease on to the response processing.
+        # The CREATE request passes the Lease on to the registration of the open from the response.
         for o in (open, other_open):
-            _, receive = _create_with_lease(o, lease)
-            receive(mocker.MagicMock())
+            create, response_func = _create_with_lease(o, lease)
+            _receive_create_response(o, create)
+            response_func(mocker.MagicMock())
 
         # Both opens hold the Lease they were created with.
         assert open.lease is lease
@@ -3238,8 +3328,9 @@ class TestLease:
         # [MS-SMB2] 3.3.5.9.8, the server can grant a batch oplock instead of the lease.
         open = _open_for_lease(mocker, oplock_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH)
         lease = Lease(_RWH)
-        _, receive = _create_with_lease(open, lease)
-        receive(mocker.MagicMock())
+        create, response_func = _create_with_lease(open, lease)
+        _receive_create_response(open, create)
+        response_func(mocker.MagicMock())
 
         assert open.lease is None
         assert open.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_BATCH
@@ -3253,7 +3344,7 @@ def _open_for_lease(
     oplock_level: int = RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE,
     contexts: list[SMB2CreateResponseLease | SMB2CreateResponseLeaseV2] | None = None,
 ) -> Open:
-    """Returns an Open on a connection that negotiated the dialect and leasing support, see _open_with_create_response."""
+    """Returns an Open on a connection with the dialect and leasing support, see _open_with_create_response."""
     open, _ = _open_with_create_response(mocker, oplock_level, contexts or [])
     open.connection.dialect = dialect
     open.connection.supports_file_leasing = supports_file_leasing
@@ -3275,6 +3366,12 @@ def _create_with_lease(open: Open, lease: Lease, **kwargs: Any) -> tuple[SMB2Cre
         **kwargs,
     )
     return request, receive
+
+
+def _receive_create_response(open: Open, create: SMB2CreateRequest) -> None:
+    """Runs the hook of the CREATE request with the mocked response, as the receive thread does."""
+    assert create._on_response is not None
+    create._on_response(open.connection.receive(MagicMock()))
 
 
 def _open_with_create_response(
@@ -3304,7 +3401,9 @@ def _open_with_create_response(
     create_response["buffer"] = buffer
 
     connection = Connection(uuid.uuid4(), "server", 445, True)
-    receive = mocker.MagicMock(return_value={"data": mocker.MagicMock(get_value=lambda: create_response.pack())})
+    response = SMB2HeaderResponse()
+    response["data"] = create_response.pack()
+    receive = mocker.MagicMock(return_value=response)
     mocker.patch.object(connection, "receive", receive)
 
     tree = mocker.MagicMock()
@@ -3330,6 +3429,17 @@ def _assert_acknowledgments_completed(connection):
     assert not connection.outstanding_requests
 
 
+def _wait_for(condition, timeout=5):
+    """
+    Waits up to timeout seconds for the condition to be true and returns whether it is. A break the server sent before
+    a response is processed on the dispatcher thread, which can be after the response was returned to the caller.
+    """
+    end = time.monotonic() + timeout
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.05)
+    return condition()
+
+
 def _connect_tree(smb_real, encrypted):
     """
     Returns a new (connection, tree) to the test share, acting as a separate client to the server. smb_real is the
@@ -3345,7 +3455,7 @@ def _connect_tree(smb_real, encrypted):
     return connection, tree
 
 
-def _create_shared(open, create_disposition, oplock_level, create_contexts=None):
+def _create_shared(open, create_disposition, oplock_level, create_contexts=None, lease=None):
     """Opens the file for read and write while letting other clients open it too."""
     open.create(
         ImpersonationLevel.Impersonation,
@@ -3356,4 +3466,5 @@ def _create_shared(open, create_disposition, oplock_level, create_contexts=None)
         CreateOptions.FILE_NON_DIRECTORY_FILE,
         create_contexts=create_contexts,
         oplock_level=oplock_level,
+        lease=lease,
     )

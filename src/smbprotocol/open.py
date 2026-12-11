@@ -35,7 +35,7 @@ from smbprotocol.file_info import (  # While this shouldn't ever be removed, we 
     FileStreamInformation,
     InfoType,
 )
-from smbprotocol.header import Commands
+from smbprotocol.header import Commands, SMB2HeaderResponse
 from smbprotocol.structure import (
     BytesField,
     DateTimeField,
@@ -352,6 +352,9 @@ class SMB2CreateRequest(Structure):
     """
 
     COMMAND = Commands.SMB2_CREATE
+
+    # Set by Open.create(), the receive thread runs it on the successful response, see Connection._send().
+    _on_response: Callable[[SMB2HeaderResponse], None] | None = None
 
     def __init__(self):
         # pep 80 char issues force me to define this here
@@ -1621,8 +1624,12 @@ class Open:
             self.file_attributes = file_attributes
             self.create_disposition = create_disposition
 
+        # The receive thread registers the open from the response before waking up the thread waiting for it, so a
+        # break the server sends right after the response finds the open.
+        create._on_response = functools.partial(self._register_create_response, lease=lease)
+
         if not send:
-            return create, functools.partial(self._create_response, lease=lease)
+            return create, self._create_response
 
         log.info(
             "Session: %s, Tree Connect: %s - sending SMB2 Create Request for file %s",
@@ -1633,13 +1640,44 @@ class Open:
 
         log.debug(create)
         request = self.connection.send(create, self.tree_connect.session.session_id, self.tree_connect.tree_connect_id)
-        return self._create_response(request, lease=lease)
+        return self._create_response(request)
 
-    def _create_response(self, request, *, lease: Lease | None = None):
+    def _register_create_response(self, response: SMB2HeaderResponse, *, lease: Lease | None) -> None:
         """
-        :param request: The Request of the CREATE.
+        Registers the open from the successful CREATE response. Runs on the receive thread before the thread waiting
+        for the response is woken up, so it only sets what processing a break needs. _create_response() sets the rest.
+
+        :param response: The header of the CREATE response.
         :param lease: The Lease passed to create(), which the open holds if the server grants it.
         """
+        create_response = SMB2CreateResponse()
+        create_response.unpack(response["data"].get_value())
+
+        self._connected = True
+        self.file_id = create_response["file_id"].get_value()
+        self.tree_connect.session.open_table[self.file_id] = self
+        self.oplock_level = create_response["oplock_level"].get_value()
+
+        # Lease breaks only identify the lease by its key so the connection keeps track of the opens holding each
+        # lease, [MS-SMB2] 3.2.5.19.2. An Open created again without being closed no longer holds the lease of its
+        # previous handle.
+        self._release_lease()
+        if self.oplock_level != RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE:
+            return
+
+        for context in create_response["buffer"].get_value():
+            data = context.get_context_data()
+            if isinstance(data, (SMB2CreateResponseLease, SMB2CreateResponseLeaseV2)):
+                state = data["lease_state"].get_value()
+                if lease is not None:
+                    # The server grants the lease with the key that was requested, [MS-SMB2] 3.3.5.9.8.
+                    self.connection._leases.add(self, lease, state)
+                    self._lease = lease
+                else:
+                    self._lease = self.connection._leases.add_by_key(self, data["lease_key"].get_value(), state)
+                break
+
+    def _create_response(self, request):
         log.info(
             "Session: %s, Tree Connect: %s - receiving SMB2 Create Response",
             self.tree_connect.session.username,
@@ -1653,12 +1691,8 @@ class Open:
         # reflected in the padding2 of the context response.
         create_response["create_contexts_length"] = len(create_response["buffer"])
 
-        self._connected = True
         log.debug(create_response)
 
-        self.file_id = create_response["file_id"].get_value()
-        self.tree_connect.session.open_table[self.file_id] = self
-        self.oplock_level = create_response["oplock_level"].get_value()
         self.durable = False
         self.resilient_handle = False
         self.last_disconnect_time = 0
@@ -1677,22 +1711,6 @@ class Open:
             create_contexts_response = []
             for context in create_response["buffer"].get_value():
                 create_contexts_response.append(context.get_context_data())
-
-        # Lease breaks only identify the lease by its key so the connection keeps track of the opens holding each
-        # lease, [MS-SMB2] 3.2.5.19.2. An Open created again without being closed no longer holds the lease of its
-        # previous handle.
-        self._release_lease()
-        if self.oplock_level == RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE:
-            for context in create_contexts_response or []:
-                if isinstance(context, (SMB2CreateResponseLease, SMB2CreateResponseLeaseV2)):
-                    state = context["lease_state"].get_value()
-                    if lease is not None:
-                        # The server grants the lease with the key that was requested, [MS-SMB2] 3.3.5.9.8.
-                        self.connection._leases.add(self, lease, state)
-                        self._lease = lease
-                    else:
-                        self._lease = self.connection._leases.add_by_key(self, context["lease_key"].get_value(), state)
-                    break
 
         return create_contexts_response
 
