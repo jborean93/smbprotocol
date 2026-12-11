@@ -52,6 +52,7 @@ from smbprotocol.ioctl import SMB2IOCTLRequest
 from smbprotocol.open import (
     Lease,
     LeaseBreakFlags,
+    LeaseBreakInfo,
     OplockBreakInfo,
     RequestedOplockLevel,
     SMB2LeaseBreakAcknowledgment,
@@ -153,6 +154,7 @@ def _lease_break_response() -> SMB2HeaderResponse:
 
 
 _RWH = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING
+_RH = LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING
 
 
 def _lease_open(mocker: MockerFixture, session_id: int, tree_connect_id: int) -> MagicMock:
@@ -1463,6 +1465,110 @@ class TestConnection:
 
         assert mocked.send.call_count == 0
         assert lease.state == _RWH
+
+    @pytest.mark.parametrize(
+        "returned, ack_state",
+        [
+            (None, _RH),
+            (_RH, _RH),
+            (LeaseState.SMB2_LEASE_READ_CACHING, LeaseState.SMB2_LEASE_READ_CACHING),
+            (LeaseState.SMB2_LEASE_NONE, LeaseState.SMB2_LEASE_NONE),
+        ],
+        ids=["none-requested", "requested", "subset", "lease-none"],
+    )
+    def test_process_lease_break_callback(self, mocker: MockerFixture, returned: int | None, ack_state: int) -> None:
+        mocked, lease, _ = _connection_with_lease(mocker, b"\x11" * 16)
+        mocked.connection._leases.add_by_key(_lease_open(mocker, 3, 4), b"\x11" * 16, _RWH)
+        states_during_callback: list[int] = []
+
+        def on_break(lease: Lease, info: LeaseBreakInfo) -> int | None:
+            states_during_callback.append(lease.state)
+            return returned
+
+        callback = mocker.MagicMock(side_effect=on_break)
+        lease._on_break = callback
+        mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=_RH)))
+
+        # Called once for the lease, not once per open, while the lease still has the state before the break.
+        callback.assert_called_once_with(
+            lease, LeaseBreakInfo(current_state=_RWH, new_state=_RH, acknowledgment_required=True)
+        )
+        assert states_during_callback == [_RWH]
+        assert mocked.send.call_args[0][0]["lease_state"].get_value() == ack_state
+        assert lease.state == ack_state
+
+    @pytest.mark.parametrize(
+        "callback_kwargs, expected_log",
+        [
+            ({"side_effect": Exception("test")}, "Lease on_break callback failed"),
+            # Not a subset of the state the server broke the lease to, [MS-SMB2] 2.2.24.2.
+            ({"return_value": _RWH}, "callback returned 7 for a break"),
+            # A subset, but handle caching without read caching is not a lease state.
+            ({"return_value": LeaseState.SMB2_LEASE_HANDLE_CACHING}, "callback returned 2 for a break"),
+            ({"return_value": "invalid"}, "callback returned 'invalid' for a break"),
+        ],
+        ids=["raises", "not-subset", "not-a-lease-state", "not-a-state"],
+    )
+    def test_process_lease_break_callback_invalid(
+        self,
+        mocker: MockerFixture,
+        caplog: pytest.LogCaptureFixture,
+        callback_kwargs: dict[str, object],
+        expected_log: str,
+    ) -> None:
+        mocked, lease, _ = _connection_with_lease(mocker, b"\x11" * 16)
+        lease._on_break = mocker.MagicMock(**callback_kwargs)
+        mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=_RH)))
+
+        # Acknowledged with the state the server requested.
+        assert mocked.send.call_args[0][0]["lease_state"].get_value() == _RH
+        assert lease.state == _RH
+        assert expected_log in caplog.text
+
+    def test_process_lease_break_callback_no_ack_required(self, mocker: MockerFixture) -> None:
+        mocked, lease, _ = _connection_with_lease(mocker, b"\x11" * 16)
+        states_during_callback: list[int] = []
+
+        def on_break(lease: Lease, info: LeaseBreakInfo) -> int | None:
+            states_during_callback.append(lease.state)
+            return _RWH
+
+        callback = mocker.MagicMock(side_effect=on_break)
+        lease._on_break = callback
+        mocked.connection._process_unsolicited(_break_header(_lease_break(ack_required=False)))
+
+        # Called so the user knows, the server expects no acknowledgment and the returned state is ignored.
+        callback.assert_called_once_with(
+            lease,
+            LeaseBreakInfo(current_state=_RWH, new_state=LeaseState.SMB2_LEASE_NONE, acknowledgment_required=False),
+        )
+        assert states_during_callback == [LeaseState.SMB2_LEASE_NONE]
+        assert mocked.send.call_count == 0
+        assert lease.state == LeaseState.SMB2_LEASE_NONE
+
+    def test_process_lease_break_opens_closed_by_callback(self, mocker: MockerFixture) -> None:
+        mocked, lease, lease_open = _connection_with_lease(mocker, b"\x11" * 16)
+        other_open = _lease_open(mocker, 3, 4)
+        mocked.connection._leases.add_by_key(other_open, b"\x11" * 16, _RWH)
+
+        def close_first(lease: Lease, info: LeaseBreakInfo) -> None:
+            mocked.connection._leases.remove(lease_open, lease)
+
+        lease._on_break = close_first
+        mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=_RH)))
+
+        # Sent on an open that remains after the callback.
+        assert mocked.send.call_args[1] == {"sid": 3, "tid": 4}
+
+        def close_all(lease: Lease, info: LeaseBreakInfo) -> None:
+            mocked.connection._leases.remove(other_open, lease)
+
+        lease._on_break = close_all
+        mocked.connection._process_unsolicited(_break_header(_lease_break(new_state=LeaseState.SMB2_LEASE_NONE)))
+
+        # Closing every open acknowledges the break, the lease keeps the state of the previous break.
+        assert mocked.send.call_count == 1
+        assert lease.state == _RH
 
     def test_message_worker_lease_break_send_failure(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture

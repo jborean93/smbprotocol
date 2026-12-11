@@ -56,6 +56,7 @@ from smbprotocol.open import (
     InfoType,
     Lease,
     LeaseBreakFlags,
+    LeaseBreakInfo,
     LockFlags,
     Open,
     ReadWriteChannel,
@@ -3060,11 +3061,30 @@ class TestLeaseTable:
         table.add_by_key(mocker.MagicMock(), b"\x11" * 16, _RWH)
 
         # The acknowledgment is sent on the first open of the lease.
-        assert table.break_lease(b"\x11" * 16, LeaseState.SMB2_LEASE_READ_CACHING) == (lease, open_1)
+        assert table.break_lease(lease, LeaseState.SMB2_LEASE_READ_CACHING) is open_1
         assert lease.state == LeaseState.SMB2_LEASE_READ_CACHING
 
-    def test_break_lease_unknown(self) -> None:
-        assert _LeaseTable().break_lease(b"\x11" * 16, LeaseState.SMB2_LEASE_NONE) is None
+    def test_break_lease_not_held(self, mocker: MockerFixture) -> None:
+        table = _LeaseTable()
+        open_1 = mocker.MagicMock()
+        lease = table.add_by_key(open_1, b"\x11" * 16, _RWH)
+
+        # Every open of the lease was closed, the state is left untouched.
+        table.remove(open_1, lease)
+        assert table.break_lease(lease, LeaseState.SMB2_LEASE_NONE) is None
+        assert lease.state == _RWH
+
+        # The file was reopened with the same key, which is now held by another Lease.
+        other_lease = table.add_by_key(mocker.MagicMock(), b"\x11" * 16, _RWH)
+        assert other_lease is not lease
+        assert table.break_lease(lease, LeaseState.SMB2_LEASE_NONE) is None
+        assert lease.state == _RWH
+        assert other_lease.state == _RWH
+
+        # A Lease that was never held on this connection.
+        foreign = Lease(_RWH)
+        assert table.break_lease(foreign, LeaseState.SMB2_LEASE_READ_CACHING) is None
+        assert foreign.state == LeaseState.SMB2_LEASE_NONE
 
     def test_acknowledgment_failed(self, mocker: MockerFixture) -> None:
         table = _LeaseTable()
@@ -3099,6 +3119,13 @@ class TestLease:
 
         # Nothing is granted until an open is created with the lease.
         assert lease.state == LeaseState.SMB2_LEASE_NONE
+
+    def test_on_break(self) -> None:
+        def on_break(lease: Lease, info: LeaseBreakInfo) -> None:
+            pass
+
+        assert Lease(_RWH, on_break=on_break)._on_break is on_break
+        assert Lease(_RWH)._on_break is None
 
     @pytest.mark.parametrize(
         "dialect, context_type",

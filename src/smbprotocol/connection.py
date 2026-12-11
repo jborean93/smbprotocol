@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.ciphers import aead, algorithms
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
 from smbprotocol._text import to_text
+from smbprotocol.create_contexts import LeaseState
 from smbprotocol.exceptions import (
     SMB2SymbolicLinkErrorResponse,
     SMBConnectionClosed,
@@ -39,7 +40,9 @@ from smbprotocol.header import (
     SMB2HeaderResponse,
 )
 from smbprotocol.open import (
+    Lease,
     LeaseBreakFlags,
+    LeaseBreakInfo,
     Open,
     OplockBreakInfo,
     RequestedOplockLevel,
@@ -81,6 +84,17 @@ _OPLOCK_ACKNOWLEDGMENT_LEVELS = {
         RequestedOplockLevel.SMB2_OPLOCK_LEVEL_NONE,
     ),
 }
+
+# The states a lease can have, [MS-SMB2] 3.3.1.12.
+_LEASE_STATES = frozenset(
+    (
+        LeaseState.SMB2_LEASE_NONE,
+        LeaseState.SMB2_LEASE_READ_CACHING,
+        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING,
+        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING,
+        LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_WRITE_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING,
+    )
+)
 
 
 class SecurityMode:
@@ -1690,29 +1704,44 @@ class Connection:
     def _process_lease_break(self, notification: SMB2LeaseBreakNotification) -> None:
         """
         Processes a Lease Break Notification as per [MS-SMB2] 3.2.5.19.2. The library does not cache any data for an
-        open so there is nothing to flush and the break is acknowledged with the state the server requested.
+        open, the on_break callback of the Lease is called for the user to flush what it cached and choose the state
+        to acknowledge the break with.
 
         :param notification: The SMB2LeaseBreakNotification received from the server.
         """
         lease_key = notification["lease_key"].get_value()
         new_state = notification["new_lease_state"].get_value()
 
-        broken = self._leases.break_lease(lease_key, new_state)
-        if broken is None:
+        lease = self._leases.get(lease_key)
+        if lease is None:
             # Closing every open of the lease, which makes the connection forget it, is an implicit acknowledgment.
             log.info("Received lease break for unknown lease %s, nothing to acknowledge", lease_key.hex())
             return
 
-        lease, ack_open = broken
+        info = LeaseBreakInfo(
+            current_state=notification["current_lease_state"].get_value(),
+            new_state=new_state,
+            acknowledgment_required=notification["flags"].has_flag(
+                LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED
+            ),
+        )
 
-        if not notification["flags"].has_flag(LeaseBreakFlags.SMB2_NOTIFY_BREAK_LEASE_FLAG_ACK_REQUIRED):
+        if not info.acknowledgment_required:
             log.info("Received lease break for %s to state %d", lease_key.hex(), new_state)
+            self._leases.break_lease(lease, new_state)
+            self._call_on_lease_break(lease, info)
             return
 
-        log.info("Acknowledging lease break for %s to state %d", lease_key.hex(), new_state)
+        ack_state = self._call_on_lease_break(lease, info)
+        ack_open = self._leases.break_lease(lease, ack_state)
+        if ack_open is None:
+            log.info("Lease %s has no remaining opens, nothing to acknowledge", lease_key.hex())
+            return
+
+        log.info("Acknowledging lease break for %s to state %d", lease_key.hex(), ack_state)
         ack = SMB2LeaseBreakAcknowledgment()
         ack["lease_key"] = lease_key
-        ack["lease_state"] = new_state
+        ack["lease_state"] = ack_state
 
         header = self._send_break_acknowledgment(ack, ack_open)
         if header is None:
@@ -1722,6 +1751,40 @@ class Connection:
         response = SMB2LeaseBreakResponse()
         response.unpack(header["data"].get_value())
         log.debug("%s", response)
+
+    def _call_on_lease_break(self, lease: Lease, info: LeaseBreakInfo) -> int:
+        """
+        Calls the on_break callback of the Lease, if any.
+
+        :param lease: The Lease the server broke.
+        :param info: The LeaseBreakInfo of the break.
+        :return: The state to acknowledge the break with, the state the server requested unless the callback returned
+            another valid lease state that is a subset of it, [MS-SMB2] 2.2.24.2.
+        """
+        callback = lease._on_break
+        if callback is None:
+            return info.new_state
+
+        try:
+            state = callback(lease, info)
+        except Exception:
+            log.exception("Lease on_break callback failed, acknowledging with the state the server requested")
+            return info.new_state
+
+        if state is None or not info.acknowledgment_required:
+            return info.new_state
+
+        if not isinstance(state, int) or state not in _LEASE_STATES or state & ~info.new_state:
+            log.warning(
+                "Lease on_break callback returned %r for a break from state %d to %d, acknowledging with the state "
+                "the server requested",
+                state,
+                info.current_state,
+                info.new_state,
+            )
+            return info.new_state
+
+        return state
 
     def _generate_signature(self, b_header, signing_key, message_id, response, command):
         b_header = b_header[:48] + (b"\x00" * 16) + b_header[64:]
