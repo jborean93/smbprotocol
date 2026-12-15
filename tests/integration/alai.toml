@@ -1,0 +1,6 @@
+[project]
+collections = [
+    "ansible.windows>=3.9.2",
+    "community.windows>=3.3.0",
+    "microsoft.ad>=1.12.1",
+]
