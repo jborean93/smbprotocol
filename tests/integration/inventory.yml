@@ -6,41 +6,38 @@ all:
           hosts:
             DC01:
               ansible_host: 192.168.65.10
-              vagrant_box: jborean93/WindowsServer2022
+              vagrant_box: jborean93/WindowsServer2025
         win_children:
           hosts:
-            SERVER2012R2:
+            TESTWIN:
               ansible_host: 192.168.65.11
-              vagrant_box: jborean93/WindowsServer2012R2
-            SERVER2019:
+              vagrant_box: jborean93/WindowsServer2025
+            DFSWIN:
               ansible_host: 192.168.65.12
-              vagrant_box: jborean93/WindowsServer2022
+              vagrant_box: jborean93/WindowsServer2025
       vars:
         ansible_connection: psrp
         ansible_port: 5985
         python_interpreters:
-        - C:\Program Files\Python37
-        - C:\Program Files (x86)\Python37-32
-        - C:\Program Files\Python38
-        - C:\Program Files (x86)\Python38-32
-        - C:\Program Files\Python39
-        - C:\Program Files (x86)\Python39-32
-        - C:\Program Files\Python310
-        - C:\Program Files (x86)\Python310-32
+        - C:\Program Files\Python311
+        - C:\Program Files\Python312
+        - C:\Program Files\Python313
+        - C:\Program Files\Python314
+        - C:\Program Files\Python315
         python_venv_path: C:\temp\venv
 
     linux:
       children:
         linux_children:
           hosts:
-            CENTOS8:
+            TESTLINUX:
               ansible_host: 192.168.65.13
-              vagrant_box: centos/stream8
+              vagrant_box: almalinux/10
 
       vars:
         ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no
         python_interpreters:
-        - /usr/bin/python3.8
+        - /usr/bin/python3.12
         python_venv_path: ~/venv
 
   vars:

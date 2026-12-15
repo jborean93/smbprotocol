@@ -3,67 +3,63 @@
   gather_facts: no
   tasks:
   - name: get network connection for private adapter
-    win_shell: |
-      foreach ($instance in (Get-CimInstance -ClassName Win32_NetworkAdapter -Filter "Netenabled='True'")) {
-          $instance_config = Get-CimInstance -ClassName WIn32_NetworkAdapterConfiguration -Filter "Index = '$($instance.Index)'"
-          if ($instance_config.IPAddress -contains "{{ansible_host}}") {
-              $instance.NetConnectionID
-          }
-      }
-    changed_when: no
-    register: network_connection_name_raw
+    ansible.windows.win_powershell:
+      parameters:
+        IPAddress: '{{ ansible_host }}'
+      script: |
+        param($IPAddress)
 
-  - name: fail if we didn't get a network connection name
-    fail:
-      msg: Failed to get the Windows network connection name
-    when: network_connection_name_raw.stdout_lines | count != 1
+        $Ansible.Changed = $false
 
-  - name: set fact of network connection name
-    set_fact:
-      network_connection_name: '{{ network_connection_name_raw.stdout | trim }}'
+        foreach ($instance in (Get-CimInstance -ClassName Win32_NetworkAdapter -Filter "Netenabled='True'")) {
+            $config = Get-CimInstance -ClassName WIn32_NetworkAdapterConfiguration -Filter "Index = '$($instance.Index)'"
+            if ($config.IPAddress -contains $IPAddress) {
+                $instance.NetConnectionID
+            }
+        }
+    register:
+      network_connection_name: _task.result.output[0]
 
   - name: allow SMB traffic in
-    win_firewall_rule:
+    community.windows.win_firewall_rule:
       name: File and Printer Sharing (SMB-In)
       state: present
-      enabled: yes
+      enabled: true
+
 
 - name: create Domain Controller
   hosts: win_controller
   gather_facts: no
   tasks:
   - name: set the DNS for the specified adapter to localhost
-    win_dns_client:
+    ansible.windows.win_dns_client:
       adapter_name: '{{ network_connection_name }}'
       ipv4_addresses: 127.0.0.1
 
   - name: ensure domain exists and DC is promoted as a domain controller
-    win_domain:
+    microsoft.ad.domain:
       dns_domain_name: '{{ domain_name }}'
       safe_mode_password: '{{ domain_password }}'
-    register: domain_setup_res
-
-  - name: reboot DC if required after install
-    win_reboot:
-    when: domain_setup_res.reboot_required
+      reboot: true
 
   - name: create domain username
-    win_domain_user:
+    microsoft.ad.user:
       name: '{{ domain_username }}'
       upn: '{{ domain_upn }}'
       description: '{{ domain_username }} Domain Account'
       password: '{{ domain_password }}'
-      password_never_expires: yes
+      password_never_expires: true
       update_password: on_create
       groups:
-      - Domain Admins
+        add:
+        - Domain Admins
       state: present
 
   - name: test out domain user that was created
-    win_whoami:
+    ansible.windows.win_whoami:
     register: become_res
     failed_when: become_res.upn != domain_upn
-    become: yes
+    become: true
     become_method: runas
     vars:
       ansible_become_user: '{{ domain_upn }}'
@@ -74,79 +70,78 @@
   gather_facts: no
   tasks:
   - name: set the DNS for the private adapter to point to the DC
-    win_dns_client:
+    ansible.windows.win_dns_client:
       adapter_names: '{{ network_connection_name }}'
       ipv4_addresses: '{{ hostvars[groups["win_controller"][0]]["ansible_host"] }}'
 
   - name: join host to domain
-    win_domain_membership:
+    microsoft.ad.membership:
       dns_domain_name: '{{ domain_name }}'
       domain_admin_user: '{{ domain_upn }}'
       domain_admin_password: '{{ domain_password }}'
       state: domain
-    register: domain_join_result
-
-  - name: reboot host to finalise domain join
-    win_reboot:
-    when: domain_join_result.reboot_required
+      reboot: true
 
   - name: test out domain user logon
-    win_whoami:
+    ansible.windows.win_whoami:
     register: become_res
     failed_when: become_res.upn != domain_upn
-    become: yes
+    become: true
     become_method: runas
     vars:
       ansible_become_user: '{{ domain_upn }}'
       ansible_become_pass: '{{ domain_password }}'
 
 - name: setup up DFS server on domain
-  hosts: SERVER2019
+  hosts: DFSWIN
   gather_facts: no
   tasks:
   - name: install DFS features
-    win_feature:
+    ansible.windows.win_feature:
       name:
       - FS-DFS-Namespace
       state: present
     register: dfs_install
 
   - name: reboot after install DFS feature
-    win_reboot:
+    ansible.windows.win_reboot:
     when: dfs_install.reboot_required
 
   - name: create DFS root folder
-    win_file:
+    ansible.windows.win_file:
       path: C:\DFSRoots\dfs
       state: directory
 
   - name: create the root DFS share
-    win_share:
+    ansible.windows.win_share:
       name: dfs
       path: C:\DFSRoots\dfs
       state: present
       full: Everyone
 
   - name: configure DFS server
-    win_shell: |
-      $ErrorActionPreference = 'Stop'
-      $changed = $false
-      $dfs = Get-DfsnRoot -Domain '{{ domain_name }}' -ErrorAction SilentlyContinue
-      if (-not $dfs) {
-          $null = New-DfsnRoot -Path '\\{{ domain_name }}\dfs' -Type DomainV2 -TargetPath '\\{{ inventory_hostname }}.{{ domain_name }}\dfs'
-          $changed = $true
-      }
+    ansible.windows.win_powershell:
+      script: |
+        [CmdletBinding()]
+        param([Parameter(Mandatory)][string]$DomainName)
 
-      $folder = Get-DfsnFolder -Path '\\{{ domain_name }}\dfs\dc' -ErrorAction SilentlyContinue
-      if (-not $folder) {
-          $null = New-DfsnFolder -Path '\\{{ domain_name }}\dfs\dc' -TargetPath '\\fake-server\share\folder'
-          $null = New-DfsnFolderTarget -Path '\\{{ domain_name }}\dfs\dc' -TargetPath '\\{{ groups['win_controller'][0] }}.{{ domain_name }}\c$'
-          $changed = $true
-      }
+        $ErrorActionPreference = 'Stop'
+        $Ansible.Changed = $false
 
-      $changed
-    register: dfs_config
-    changed_when: dfs_config.stdout | trim | bool
+        $dfs = Get-DfsnRoot -Domain $DomainName -ErrorAction SilentlyContinue
+        if (-not $dfs) {
+            $null = New-DfsnRoot -Path "\\$DomainName\dfs" -Type DomainV2 -TargetPath "\\DFSWIN.$DomainName\dfs"
+            $Ansible.Changed = $true
+        }
+
+        $folder = Get-DfsnFolder -Path "\\$DomainName\dfs\dc" -ErrorAction SilentlyContinue
+        if (-not $folder) {
+            $null = New-DfsnFolder -Path "\\$DomainName\dfs\dc" -TargetPath "\\fake-server\share\folder"
+            $null = New-DfsnFolderTarget -Path "\\$DomainName\dfs\dc" -TargetPath "\\dc01.$DomainName\c`$"
+            $Ansible.Changed = $true
+        }
+      parameters:
+        DomainName: '{{ domain_name }}'
     become: yes
     become_method: runas
     vars:
@@ -154,87 +149,82 @@
       ansible_become_pass: '{{ domain_password }}'
 
 - name: set up Python interpreters on test Windows host
-  hosts: SERVER2012R2
+  hosts: TESTWIN
   gather_facts: no
   tasks:
   - name: install Python interpreters
-    win_package:
-      path: '{{ item.url }}'
-      arguments: '{{ item.arguments }}'
-      product_id: '{{ item.product_id }}'
+    ansible.windows.win_package:
+      path: https://www.python.org/ftp/python/{{ item.version }}/python-{{ item.version}}{{ item.version_suffix }}.exe
+      arguments: /quiet InstallAllUsers=1 Shortcuts=0
+      product_id: '{{ "{" ~ item.product_id ~ "}" }}'
       state: present
     with_items:
-    - url: https://www.python.org/ftp/python/3.7.9/python-3.7.9.exe
-      product_id: '{65048DA1-5996-4FF9-B20A-66EB2E68D0A4}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.7.9/python-3.7.9-amd64.exe
-      product_id: '{FF740026-2FC0-4F8A-A046-8B316AF4ECA6}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.8.10/python-3.8.10.exe
-      product_id: '{4196628C-AE5C-4304-B166-B7C1E93CDC25}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.8.10/python-3.8.10-amd64.exe
-      product_id: '{080E0048-853C-49FB-96ED-30DEF7AB6E34}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.9.13/python-3.9.13.exe
-      product_id: '{E23C472D-F346-4D47-A909-9D48E5D7252F}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.9.13/python-3.9.13-amd64.exe
-      product_id: '{90A30DAB-6FD8-4CF8-BB8B-C0DB21C69F20}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.10.6/python-3.10.6.exe
-      product_id: '{8B822DC2-4E2B-471A-B26C-6249A722DDB9}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
-    - url: https://www.python.org/ftp/python/3.10.6/python-3.10.6-amd64.exe
-      product_id: '{C3A057F3-209B-4244-9697-D69031B81AAB}'
-      arguments: /quiet InstallAllUsers=1 Shortcuts=0
+    - version: 3.11.9
+      version_suffix: -amd64
+      product_id: 9AFDC691-40E5-4B15-835F-9A524AC4672C
+
+    - version: 3.12.10
+      version_suffix: -amd64
+      product_id: DE12B597-D4BF-4B1B-BF5F-C5CE41AFBDFC
+
+    - version: 3.13.17
+      version_suffix: -amd64
+      product_id: DAC30545-E0EF-4714-BE89-50A8BB6A26BA
+
+    - version: 3.14.10
+      version_suffix: -amd64
+      product_id: D9B9D8D6-119C-492B-B7CE-CDA816C5DBCD
+
+    - version: 3.15.2
+      version_suffix: -amd64
+      product_id: C8EADAA3-9C41-4E17-9DD7-9A501AB7F978
 
   - name: ensure virtualenv package is installed for each Python install
-    win_command: '"{{ item }}\python.exe" -m pip install virtualenv'
+    ansible.windows.win_command: '"{{ item }}\python.exe" -m pip install virtualenv'
     args:
       creates: '{{ item }}\Scripts\virtualenv.exe'
     with_items: '{{ python_interpreters }}'
 
   - name: create virtualenv for each Python install
-    win_command: '"{{ item }}\python.exe" -m venv "{{ python_venv_path }}\{{ item | win_basename }}"'
+    ansible.windows.win_command: '"{{ item }}\python.exe" -m venv "{{ python_venv_path }}\{{ item | win_basename }}"'
     args:
       creates: '{{ python_venv_path }}\{{ item | win_basename }}'
     with_items: '{{ python_interpreters }}'
 
   - name: copy across wheel artifacts
-    win_copy:
+    ansible.windows.win_copy:
       src: artifact.zip
       dest: C:\temp\wheels.zip
 
   - name: ensure wheel dir exists
-    win_file:
+    ansible.windows.win_file:
       path: C:\temp\wheels
       state: directory
 
   - name: extract wheel from archive
-    win_unzip:
+    community.windows.win_unzip:
       src: C:\temp\wheels.zip
       dest: C:\temp\wheels
 
   - name: get smbprotocol artifact sdist filename
-    win_find:
+    ansible.windows.win_find:
       paths: C:\temp\wheels
       patterns: 'smbprotocol-*.tar.gz'
       use_regex: false
     register: smbprotocol_sdist_file
 
   - name: verify sdist was found
-    assert:
+    ansible.builtin.assert:
       that:
       - smbprotocol_sdist_file.files | count == 1
 
   - name: get smbprotocol artifact version
-    set_fact:
+    ansible.builtin.set_fact:
       smbprotocol_version: >-
         {{ smbprotocol_sdist_file.files[0].filename | regex_replace('smbprotocol-(?P<version>.*)\.tar\.gz', '\g<version>') }}
 
   - name: install smbprotocol into virtualenv
-    win_command: >-
+    ansible.windows.win_command: >-
       "{{ python_venv_path }}\{{ item | win_basename }}\Scripts\python.exe" -m pip
       install
       smbprotocol=={{ smbprotocol_version }}
@@ -245,7 +235,7 @@
     with_items: '{{ python_interpreters }}'
 
   - name: template out test integration file
-    win_template:
+    ansible.windows.win_template:
       src: test_integration.py.tmpl
       dest: C:\temp\test_integration.py
       block_start_string: '{!!'
@@ -259,34 +249,34 @@
   become: yes
   handlers:
   - name: restart NetworkManager.service
-    service:
+    ansible.builtin.service:
       name: NetworkManager
       state: restarted
 
   tasks:
   - name: install base packages
-    yum:
+    ansible.builtin.dnf:
       name:
       - dnsmasq
       - epel-release
       - gcc
-      - gssntlmssp
       - krb5-devel
       - krb5-workstation
-      - python38
-      - python38-devel
+      - python
+      - python-devel
+      - python-packaging
       - unzip
       - vim
       state: present
 
   - name: ensure virtualenv is installed on base Python interpreters
-    pip:
+    ansible.builtin.pip:
       name:
       - virtualenv
-      executable: /usr/bin/pip3.8
+      executable: /usr/bin/pip3.12
 
   - name: setup NetworkManager to use dnsmasq
-    copy:
+    ansible.builtin.copy:
       dest: /etc/NetworkManager/conf.d/dns.conf
       content: |
         [main]
@@ -294,30 +284,30 @@
     notify: restart NetworkManager.service
 
   - name: set dnsmasq to forward requests for domain to DC
-    copy:
+    ansible.builtin.copy:
       dest: /etc/NetworkManager/dnsmasq.d/{{ domain_name }}
       content: server=/{{ domain_name }}/{{ hostvars[groups['win_controller'][0]]["ansible_host"] }}
     notify: restart NetworkManager.service
 
   - name: template krb5.conf file
-    template:
+    ansible.builtin.template:
       src: krb5.conf.tmpl
       dest: /etc/krb5.conf
 
   - name: ensure wheel dir exists
-    file:
+    ansible.builtin.file:
       path: ~/wheels
       state: directory
     become: no
 
   - name: extract wheel artifacts
-    unarchive:
+    ansible.builtin.unarchive:
       src: artifact.zip
       dest: ~/wheels
     become: no
 
   - name: get smbprotocol artifact sdist filename
-    find:
+    ansible.builtin.find:
       paths: ~/wheels
       patterns: 'smbprotocol-*.tar.gz'
       recurse: no
@@ -326,17 +316,17 @@
     register: smbprotocol_sdist_file
 
   - name: verify sdist was found
-    assert:
+    ansible.builtin.assert:
       that:
       - smbprotocol_sdist_file.files | count == 1
 
   - name: get smbprotocol artifact version
-    set_fact:
+    ansible.builtin.set_fact:
       smbprotocol_version: >-
         {{ smbprotocol_sdist_file.files[0].path | basename | regex_replace('smbprotocol-(?P<version>.*)\.tar\.gz', '\g<version>') }}
 
   - name: create a virtualenv for each Python interpeter
-    pip:
+    ansible.builtin.pip:
       name:
       - pytest
       - smbprotocol[kerberos] == {{ smbprotocol_version }}
@@ -347,7 +337,7 @@
     with_items: '{{ python_interpreters }}'
 
   - name: template out test integration file
-    template:
+    ansible.builtin.template:
       src: test_integration.py.tmpl
       dest: ~/test_integration.py
       block_start_string: '{!!'

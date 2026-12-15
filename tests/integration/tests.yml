@@ -1,12 +1,12 @@
 - name: run integration tests on Windows
-  hosts: SERVER2012R2
+  hosts: TESTWIN
   gather_facts: no
   tags:
   - windows
 
   tasks:
   - name: run integration tests
-    win_command: '"{{ python_venv_path }}\{{ item | win_basename }}\Scripts\python.exe" -m pytest C:\temp\test_integration.py -v'
+    ansible.windows.win_command: '"{{ python_venv_path }}\{{ item | win_basename }}\Scripts\python.exe" -m pytest C:\temp\test_integration.py -v'
     with_items: '{{ python_interpreters }}'
     become: yes
     become_method: runas
@@ -22,5 +22,5 @@
 
   tasks:
   - name: run integration tests
-    command: '"{{ python_venv_path }}/{{ item | basename }}/bin/python" -m pytest ~/test_integration.py -v'
+    ansible.builtin.command: '"{{ python_venv_path }}/{{ item | basename }}/bin/python" -m pytest ~/test_integration.py -v'
     with_items: '{{ python_interpreters }}'

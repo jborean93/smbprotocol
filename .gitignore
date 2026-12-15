@@ -114,5 +114,6 @@ ENV/
 # Vagrant test files
 build-scripts/.vagrant
 tests/integration/.vagrant/
+tests/integration/collections/
 tests/integration/artifact.zip
 scratch/

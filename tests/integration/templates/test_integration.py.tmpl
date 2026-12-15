@@ -12,7 +12,7 @@ from smbclient.shutil import (
 USERNAME = '{{ domain_upn }}'
 PASSWORD = '{{ domain_password }}'
 DOMAIN_NAME = '{{ domain_name }}'
-DFS_HOST = 'SERVER2019.{{ domain_name }}'
+DFS_HOST = 'DFSWIN.{{ domain_name }}'
 DOMAIN_CONTROLLER = 'DC01.{{ domain_name }}'
 TEST_DFS_PATH = '\\\\{{ domain_name }}\\dfs\\dc'
 smbclient.ClientConfig(username=USERNAME, password=PASSWORD)
