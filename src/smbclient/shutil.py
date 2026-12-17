@@ -12,6 +12,7 @@ import sys
 from smbclient._io import SMBFileTransaction, SMBRawIO, query_info, set_info
 from smbclient._os import (
     SMBDirEntry,
+    _session_kwargs,
 )
 from smbclient._os import copyfile as smbclient_copyfile
 from smbclient._os import (
@@ -338,7 +339,7 @@ def copytree(
                 link_target = readlink(src_path, **kwargs)
                 if symlinks:
                     symlink(link_target, dst_path, **kwargs)
-                    copystat(src_path, dst_path, follow_symlinks=False)
+                    copystat(src_path, dst_path, follow_symlinks=False, **_session_kwargs(kwargs))
                     continue
                 else:
                     # Manually override the dir_entry with a new one that is the link target and copy that below.
@@ -373,7 +374,7 @@ def copytree(
             errors.append((src_path, dst_path, str(err)))
 
     try:
-        copystat(src, dst)
+        copystat(src, dst, **_session_kwargs(kwargs))
     except OSError as err:
         errors.append((src, dst, str(err)))
 
