@@ -140,20 +140,43 @@ authentication simple and only required for the first call to the server. Any
 DFS referrals are also cached in that Python process. This optimises any
 future requests to that same DFS namespace.
 
-The functions in `smbclient` have a global config object that can be used to
-set any connection defaults to use for any future connections. It can also be
-used to specify any domain based DFS settings for more advanced setups. It is
-recommended to use `ClientConfig()` to set any global credentials like so:
+The settings, connections, and DFS referrals are stored in a `Client`. Create one
+to set the default credentials and the connection details for specific servers:
 
 ```python
 import smbclient
+import smbclient.shutil
 
-smbclient.ClientConfig(username='user', password='password')
+client = smbclient.Client(username="user", password="password")
+client.add_server("server1", port=1445)
+client.add_server("server2", username="other", password="password2", encrypt=True)
+
+# The connections are closed at the end of the with block
+with client:
+    smbclient.listdir(r"\\server1\share", client=client)
+    smbclient.shutil.copy(r"\\server1\share\file", r"\\server2\share\file", client=client)
 ```
 
-The `ClientConfig` is a singleton and any future instanciations of that
-object will just update the keys being set. You can set the following keys on
-the `ClientConfig`:
+The settings for each server are also used when it is the target of a DFS
+referral. As a UNC path cannot contain a port, `add_server` is the
+recommended way to use a custom one.
+
+Functions called without the `client` kwarg use the default client. An
+application can set its own default client so it does not need to be specified
+on each call:
+
+```python
+smbclient.set_default_client(client)
+
+smbclient.listdir(r"\\server1\share")
+```
+
+The default client is shared by everything in the Python process. A library
+should create its own `Client` and use the `client` kwarg instead of changing
+the default.
+
+The following options can be set on `Client`, either when creating it or as an
+attribute afterwards:
 
 * `client_guid`: The client GUID to identify the client to the server on a new connection
 * `username`: The default username to use when creating a new SMB session if explicit credentials weren't set
@@ -164,7 +187,7 @@ the `ClientConfig`:
 * `require_secure_negotiate`: Control whether the client validates the negotiation info when connecting to a share (default: `True`).
     * More information can be found on [SMB3 Secure Dialect Negotiation](https://docs.microsoft.com/en-us/archive/blogs/openspecification/smb3-secure-dialect-negotiation)
 
-As well as setting the default credentials on the `ClientConfig` you can also
+As well as setting the default credentials on the client you can also
 specify the credentials and other connection parameters on each `smbclient`
 function or when registering a new server. These functions accept the
 following kwargs:
@@ -174,11 +197,16 @@ following kwargs:
 * `port`: Override the default port (`445`) to connect to
 * `encrypt`: Whether to force encryption on the connection, requires SMBv3 or newer on the remote server (default: `False`)
 * `connection_timeout`: Override the connection timeout in seconds (default: `60`)
+* `client`: The `Client` to use instead of the default client
+
+These kwargs take priority over the settings from `add_server`, which take
+priority over the client defaults. They apply to every server the function
+connects to, use `add_server` if the servers need different values.
 
 If using Kerberos authentication and a Kerberos ticket has already set by
 `kinit` then `smbclient` will automatically use those credentials without
 having to be explicitly set. If no ticket has been retrieved or you wish to use
-different credentials then set the default credentials on the `ClientConfig`
+different credentials then set the default credentials on the `Client`
 or specify `username` and `password` on the first request to the server.
 
 For example I only need to set the credentials on the first request to create
@@ -187,21 +215,27 @@ the directory and not for the subsequent file creation in that dir.
 ```python
 import smbclient
 
-# Optional - specify the default credentials to use on the global config object
-smbclient.ClientConfig(username='user', password='pass')
-
-# Optional - register the credentials with a server (overrides ClientConfig for that server)
-smbclient.register_session("server", username="user", password="pass")
-
 smbclient.mkdir(r"\\server\share\directory", username="user", password="pass")
 
 with smbclient.open_file(r"\\server\share\directory\file.txt", mode="w") as fd:
     fd.write(u"file contents")
 ```
 
-If you wish to reset the cache you can either start a new Python process or
-call `smbclient.reset_connection_cache()` to close all the connections that
-have been cached by the client.
+Use `client.connect("server")` to connect to a server before it is used, for
+example to check the credentials. The connections can be closed with
+`client.disconnect("server")` for a single server or `client.close()` for all
+of them. Any connections that are still open are closed when Python exits.
+
+### Older API
+
+The following are still available for existing code and use the default client.
+New code should use the `Client` equivalent:
+
+* `ClientConfig(...)`: Set the options when creating a `Client` and use `set_default_client`
+* `register_session(...)`: Use `client.add_server(...)`, and `client.connect(...)` to connect straight away
+* `delete_session(...)`: Use `client.disconnect(...)`
+* `reset_connection_cache()`: Use `client.close()`
+* The `connection_cache` kwarg: Use the `client` kwarg
 
 
 ## Logging

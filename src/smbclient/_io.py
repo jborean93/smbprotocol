@@ -6,7 +6,7 @@ import io
 import logging
 import warnings
 
-from smbclient._pool import ClientConfig, dfs_request, get_smb_tree
+from smbclient._pool import dfs_request, get_default_client, get_smb_tree
 from smbprotocol import MAX_PAYLOAD_SIZE
 from smbprotocol.exceptions import (
     NoMoreFiles,
@@ -142,17 +142,16 @@ def _resolve_dfs(raw_io):
         return
 
     # Path is on a DFS root that is linked to another server.
-    client_config = ClientConfig()
+    connection_kwargs = getattr(raw_io, f"_{SMBRawIO.__name__}__kwargs", {})
+    client = connection_kwargs.get("client") or get_default_client()
     raw_path = raw_io.name
 
     raw_path_components = [p for p in raw_path.split("\\") if p]
     referral = dfs_request(raw_io.fd.tree_connect, raw_path[1:])
-    client_config.cache_referral(referral, raw_path_components)
-    info = client_config.lookup_referral(raw_path_components)
+    client._cache_referral(referral, raw_path_components)
+    info = client._lookup_referral(raw_path_components)
     if not info:
         raise ObjectPathNotFound()
-
-    connection_kwargs = getattr(raw_io, f"_{SMBRawIO.__name__}__kwargs", {})
 
     for target in info:
         new_path = raw_path.replace(info.dfs_path, target.target_path, 1)
@@ -395,6 +394,9 @@ class SMBRawIO(io.RawIOBase):
     def __init__(
         self, path, mode="r", share_access=None, desired_access=None, file_attributes=None, create_options=0, **kwargs
     ):
+        # Ensures the same client is used for any DFS referrals even if the default client is changed.
+        kwargs["client"] = kwargs.get("client") or get_default_client()
+
         # get_smb_tree runs outside the SMBFileTransaction layer that normally translates these.
         try:
             tree, fd_path = get_smb_tree(path, **kwargs)

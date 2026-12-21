@@ -162,7 +162,7 @@ def copyfile(src, dst, follow_symlinks=True, **kwargs):
         if src_root != dst_root:
             raise ValueError("Cannot copy a symlink on different roots.")
 
-        symlink_func(readlink_func(src), dst, **src_kwargs)
+        symlink_func(readlink_func(src, **src_kwargs), dst, **src_kwargs)
         return dst
 
     if src_root is None and dst_root is None:
@@ -338,7 +338,7 @@ def copytree(
                 link_target = readlink(src_path, **kwargs)
                 if symlinks:
                     symlink(link_target, dst_path, **kwargs)
-                    copystat(src_path, dst_path, follow_symlinks=False)
+                    copystat(src_path, dst_path, follow_symlinks=False, **kwargs)
                     continue
                 else:
                     # Manually override the dir_entry with a new one that is the link target and copy that below.
@@ -373,7 +373,7 @@ def copytree(
             errors.append((src_path, dst_path, str(err)))
 
     try:
-        copystat(src, dst)
+        copystat(src, dst, **kwargs)
     except OSError as err:
         errors.append((src, dst, str(err)))
 

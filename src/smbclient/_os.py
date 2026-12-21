@@ -24,6 +24,7 @@ from smbclient._io import (
     query_info,
     set_info,
 )
+from smbclient._pool import _CONNECTION_KWARGS, get_default_client
 from smbprotocol import MAX_PAYLOAD_SIZE
 from smbprotocol._text import to_bytes, to_text
 from smbprotocol.exceptions import NoSuchFile, SMBOSError, SMBResponseException
@@ -719,11 +720,12 @@ def scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> SMBScandir
     :param kwargs: Common SMB Session arguments for smbclient.
     :return: A context-manager iterator of DirEntry objects in the directory.
     """
+    # The entries are retrieved lazily, use the same client even if the default client is changed.
+    kwargs["client"] = kwargs.get("client") or get_default_client()
     return SMBScandirIterator(_scandir(path, search_pattern, **kwargs))
 
 
 def _scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> t.Generator[SMBDirEntry, None, None]:
-    connection_cache = kwargs.get("connection_cache", None)
     with SMBDirectoryIO(path, share_access="rwd", **kwargs) as fd:
         for raw_dir_info in fd.query_directory(search_pattern, FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION):
             filename = raw_dir_info["file_name"].get_value().decode("utf-16-le")
@@ -746,7 +748,7 @@ def _scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> t.Generat
             dir_entry = SMBDirEntry(
                 SMBRawIO(rf"{path}\{filename}", **kwargs),
                 dir_info,
-                connection_cache=connection_cache,
+                connection_kwargs=kwargs,
             )
             yield dir_entry
 
@@ -1053,6 +1055,9 @@ def walk(top, topdown=True, onerror=None, follow_symlinks=False, **kwargs):
     :param follow_symlinks: Whether to follow symlinks that point to directories that are encountered.
     :param kwargs: Common SMB Session arguments for smbclient.
     """
+    # The directories are walked lazily, use the same client even if the default client is changed.
+    kwargs["client"] = kwargs.get("client") or get_default_client()
+
     try:
         scandir_gen = scandir(top, **kwargs)
     except OSError as err:
@@ -1430,12 +1435,16 @@ class SMBDirEntry:
         raw,
         dir_info: SMBDirEntryInformation,
         connection_cache=None,
+        connection_kwargs: dict[str, t.Any] | None = None,
     ):
         self._smb_raw = raw
         self._dir_info = dir_info
         self._stat = None
         self._lstat = None
-        self._connection_cache = connection_cache
+        # The kwargs can also contain options for opening the directory which do not apply to the calls made here.
+        self._connection_kwargs = {k: v for k, v in (connection_kwargs or {}).items() if k in _CONNECTION_KWARGS}
+        if connection_cache is not None:
+            self._connection_kwargs["connection_cache"] = connection_cache
 
     def __str__(self):
         return f"<{self.__class__.__name__}: {self.name!r}>"
@@ -1547,16 +1556,16 @@ class SMBDirEntry:
         if follow_symlinks:
             if not self._stat:
                 if self.is_symlink():
-                    self._stat = stat(self.path, connection_cache=self._connection_cache)
+                    self._stat = stat(self.path, **self._connection_kwargs)
                 else:
                     # Because it's not a symlink lstat will be the same as stat so set both.
                     if self._lstat is None:
-                        self._lstat = lstat(self._smb_raw.name, connection_cache=self._connection_cache)
+                        self._lstat = lstat(self._smb_raw.name, **self._connection_kwargs)
                     self._stat = self._lstat
             return self._stat
         else:
             if not self._lstat:
-                self._lstat = lstat(self.path, connection_cache=self._connection_cache)
+                self._lstat = lstat(self.path, **self._connection_kwargs)
             return self._lstat
 
     @classmethod
@@ -1584,7 +1593,7 @@ class SMBDirEntry:
             file_name=path.split("\\")[-1],
         )
 
-        dir_entry = cls(SMBRawIO(path, **kwargs), dir_info, connection_cache=kwargs.get("connection_cache", None))
+        dir_entry = cls(SMBRawIO(path, **kwargs), dir_info, connection_kwargs=kwargs)
         dir_entry._stat = file_stat
         return dir_entry
 

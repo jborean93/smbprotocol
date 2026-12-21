@@ -119,7 +119,7 @@ def test_dfs_referral_no_links_no_domain(reset_config, monkeypatch, mocker):
 
     monkeypatch.setattr(pool, "dfs_request", dfs_mock)
     monkeypatch.setattr(pool.TreeConnect, "connect", tree_mock)
-    monkeypatch.setattr(pool, "register_session", mocker.MagicMock())
+    monkeypatch.setattr(pool, "_get_session", mocker.MagicMock())
 
     with pytest.raises(ObjectPathNotFound):
         pool.get_smb_tree(r"\\server\dfs")
@@ -146,7 +146,7 @@ def test_dfs_referral_no_links_from_domain(reset_config, monkeypatch, mocker):
 def test_get_smb_tree_uses_dfs_by_default(reset_config, monkeypatch, mocker):
     connect_mock = mocker.MagicMock()
     monkeypatch.setattr(pool.TreeConnect, "connect", connect_mock)
-    monkeypatch.setattr(pool, "register_session", mocker.MagicMock())
+    monkeypatch.setattr(pool, "_get_session", mocker.MagicMock())
 
     pool.get_smb_tree(r"\\server\share\file.txt")
 
@@ -156,7 +156,7 @@ def test_get_smb_tree_uses_dfs_by_default(reset_config, monkeypatch, mocker):
 def test_get_smb_tree_skip_dfs_disables_dfs_on_tree(reset_config, monkeypatch, mocker):
     connect_mock = mocker.MagicMock()
     monkeypatch.setattr(pool.TreeConnect, "connect", connect_mock)
-    monkeypatch.setattr(pool, "register_session", mocker.MagicMock())
+    monkeypatch.setattr(pool, "_get_session", mocker.MagicMock())
     pool.ClientConfig(skip_dfs=True)
 
     pool.get_smb_tree(r"\\server\share\file.txt")
@@ -168,7 +168,7 @@ def test_get_smb_tree_skip_dfs_does_not_request_root_referral(reset_config, monk
     dfs_mock = mocker.MagicMock()
     monkeypatch.setattr(pool, "dfs_request", dfs_mock)
     monkeypatch.setattr(pool.TreeConnect, "connect", mocker.MagicMock(side_effect=(BadNetworkName(), None)))
-    monkeypatch.setattr(pool, "register_session", mocker.MagicMock())
+    monkeypatch.setattr(pool, "_get_session", mocker.MagicMock())
     pool.ClientConfig(skip_dfs=True)
 
     with pytest.raises(BadNetworkName):
@@ -188,6 +188,7 @@ def test_resolve_dfs_referral_no_links(reset_config, monkeypatch, mocker):
     raw_io = mocker.MagicMock()
     raw_io.name = r"\\server\dfs"
     raw_io.fd.tree_connect.is_dfs_share = True
+    raw_io._SMBRawIO__kwargs = {}
 
     with pytest.raises(ObjectPathNotFound):
         list(io._resolve_dfs(raw_io))
@@ -358,7 +359,7 @@ def test_get_smb_tree_ignores_referral_for_other_server(reset_config, monkeypatc
     register_mock = mocker.MagicMock()
     monkeypatch.setattr(pool, "dfs_request", dfs_mock)
     monkeypatch.setattr(pool.TreeConnect, "connect", mocker.MagicMock(side_effect=(BadNetworkName(), None, None)))
-    monkeypatch.setattr(pool, "register_session", register_mock)
+    monkeypatch.setattr(pool, "_get_session", register_mock)
 
     with pytest.raises(ObjectPathNotFound):
         pool.get_smb_tree(r"\\server\dfs\file.txt")
@@ -379,6 +380,7 @@ def test_resolve_dfs_ignores_referral_for_other_server(reset_config, monkeypatch
     raw_io = mocker.MagicMock()
     raw_io.name = r"\\server\dfs\link\file.txt"
     raw_io.fd.tree_connect.is_dfs_share = True
+    raw_io._SMBRawIO__kwargs = {}
 
     with pytest.raises(ObjectPathNotFound):
         list(io._resolve_dfs(raw_io))

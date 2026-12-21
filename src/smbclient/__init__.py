@@ -40,8 +40,11 @@ from smbclient._os import (
     walk,
 )
 from smbclient._pool import (
+    Client,
     ClientConfig,
     delete_session,
+    get_default_client,
     register_session,
     reset_connection_cache,
+    set_default_client,
 )
