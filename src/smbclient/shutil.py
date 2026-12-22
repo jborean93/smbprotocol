@@ -338,7 +338,7 @@ def copytree(
                 link_target = readlink(src_path, **kwargs)
                 if symlinks:
                     symlink(link_target, dst_path, **kwargs)
-                    copystat(src_path, dst_path, follow_symlinks=False)
+                    copystat(src_path, dst_path, follow_symlinks=False, **dir_entry._smb_raw._kwargs)
                     continue
                 else:
                     # Manually override the dir_entry with a new one that is the link target and copy that below.
@@ -373,7 +373,10 @@ def copytree(
             errors.append((src_path, dst_path, str(err)))
 
     try:
-        copystat(src, dst)
+        if is_remote_path(src) or is_remote_path(dst):
+            # There may be no dir_entry to read these from, src can be empty or a local path.
+            kwargs = SMBRawIO(src if is_remote_path(src) else dst, **kwargs)._kwargs
+        copystat(src, dst, **kwargs)
     except OSError as err:
         errors.append((src, dst, str(err)))
 

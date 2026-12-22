@@ -10,9 +10,16 @@ import smbclient
 import smbclient._io as io
 import smbclient.shutil
 from smbclient._io import SMBRawIO
+from smbclient._os import SMBDirEntry, SMBStatResult
 from smbprotocol.exceptions import NoMoreFiles, SMBOSError
-from smbprotocol.file_info import FileIdFullDirectoryInformation, FileNamesInformation
+from smbprotocol.file_info import (
+    FileAttributes,
+    FileIdFullDirectoryInformation,
+    FileNamesInformation,
+)
 from smbprotocol.header import NtStatus
+from smbprotocol.open import DirectoryAccessMask
+from smbprotocol.reparse_point import ReparseTags
 
 
 @pytest.fixture
@@ -198,3 +205,78 @@ def test_copytree_to_local_invalid_entry_name(dir_listing, mocker, tmp_path, nam
     assert copy_mock.call_count == 0
     assert list(tmp_path.iterdir()) == [dst.parent]
     assert list(dst.parent.iterdir()) == []
+
+
+def test_scandir_entry_stat_uses_scandir_kwargs(mocker):
+    mocker.patch.object(io, "get_smb_tree", side_effect=lambda path, **kwargs: (mocker.MagicMock(), path))
+    link = _dir_entry("link")
+    link["file_attributes"] = FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
+    link["ea_size"] = ReparseTags.IO_REPARSE_TAG_SYMLINK
+    mocker.patch.object(io, "Open").return_value.query_directory.side_effect = [
+        [_dir_entry("file.txt"), link],
+        NoMoreFiles(),
+    ]
+    mock_stat = mocker.patch.object(smbclient._os, "stat")
+    mock_stat.return_value = SMBStatResult._make([0] * len(SMBStatResult._fields))
+    mock_lstat = mocker.patch.object(smbclient._os, "lstat")
+    cache = {}
+    kwargs = {"username": "user", "password": "pass", "port": 8445, "connection_cache": cache}
+
+    with smbclient.scandir(
+        r"\\server\share\dir", desired_access=DirectoryAccessMask.GENERIC_READ, **kwargs
+    ) as scan_gen:
+        file_entry, link_entry = scan_gen
+
+    file_entry.stat()
+    link_entry.stat()
+    link_entry.stat(follow_symlinks=False)
+    SMBDirEntry.from_path(r"\\server\share\target", **kwargs).stat(follow_symlinks=False)
+
+    assert [c.args[0] for c in mock_lstat.call_args_list] == [
+        r"\\server\share\dir\file.txt",
+        r"\\server\share\dir\link",
+        r"\\server\share\target",
+    ]
+    assert [c.args[0] for c in mock_stat.call_args_list] == [r"\\server\share\dir\link", r"\\server\share\target"]
+    for call in mock_lstat.call_args_list + mock_stat.call_args_list:
+        assert call.kwargs == {**call.kwargs, **kwargs}
+        assert "desired_access" not in call.kwargs
+
+
+@pytest.mark.parametrize("symlinks", [False, True])
+def test_copytree_copystat_uses_copytree_kwargs(mocker, symlinks):
+    mocker.patch.object(io, "get_smb_tree", side_effect=lambda path, **kwargs: (mocker.MagicMock(), path))
+    link = _dir_entry("link")
+    link["file_attributes"] = FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
+    link["ea_size"] = ReparseTags.IO_REPARSE_TAG_SYMLINK
+    mocker.patch.object(io, "Open").return_value.query_directory.side_effect = [[link], NoMoreFiles()]
+    mocker.patch.object(smbclient.shutil, "makedirs")
+    mocker.patch.object(smbclient.shutil, "readlink", return_value=r"\\server\share\target")
+    mocker.patch.object(smbclient.shutil, "symlink")
+    mocker.patch.object(smbclient.shutil.SMBDirEntry, "from_path").return_value.is_dir.return_value = False
+    mock_copystat = mocker.patch.object(smbclient.shutil, "copystat")
+    kwargs = {"username": "user", "password": "pass", "port": 8445, "connection_cache": {}}
+
+    smbclient.shutil.copytree(
+        r"\\server\share\src",
+        r"\\server\share\dst",
+        symlinks=symlinks,
+        copy_function=mocker.MagicMock(),
+        desired_access=DirectoryAccessMask.GENERIC_READ,
+        **kwargs,
+    )
+
+    expected = [mocker.call(r"\\server\share\src", r"\\server\share\dst", **kwargs)]
+    if symlinks:
+        expected.insert(
+            0, mocker.call(r"\\server\share\src\link", r"\\server\share\dst\link", follow_symlinks=False, **kwargs)
+        )
+    assert mock_copystat.call_args_list == expected
+
+
+def test_copytree_local_to_local_with_kwargs(tmp_path):
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+
+    smbclient.shutil.copytree(str(tmp_path / "src"), str(tmp_path / "dst"), username="user", port=8445)
+
+    assert (tmp_path / "dst" / "sub").is_dir()

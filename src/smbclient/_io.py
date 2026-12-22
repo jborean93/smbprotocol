@@ -152,7 +152,7 @@ def _resolve_dfs(raw_io):
     if not info:
         raise ObjectPathNotFound()
 
-    connection_kwargs = getattr(raw_io, f"_{SMBRawIO.__name__}__kwargs", {})
+    connection_kwargs = raw_io._kwargs
 
     for target in info:
         new_path = raw_path.replace(info.dfs_path, target.target_path, 1)
@@ -407,7 +407,7 @@ class SMBRawIO(io.RawIOBase):
         self._name = path
         self._offset = 0
         self._flush = False
-        self.__kwargs = kwargs  # Used in open for DFS referrals
+        self._kwargs = kwargs  # Used in open for DFS referrals
 
         if desired_access is None:
             desired_access = 0
