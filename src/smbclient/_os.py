@@ -722,12 +722,6 @@ def scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> SMBScandir
     return SMBScandirIterator(_scandir(path, search_pattern, **kwargs))
 
 
-def _session_kwargs(kwargs: dict[str, t.Any]) -> dict[str, t.Any]:
-    # Drop the open parameters, functions like stat() set their own.
-    open_params = ("mode", "share_access", "desired_access", "file_attributes", "create_options")
-    return {k: v for k, v in kwargs.items() if k not in open_params}
-
-
 def _scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> t.Generator[SMBDirEntry, None, None]:
     with SMBDirectoryIO(path, share_access="rwd", **kwargs) as fd:
         for raw_dir_info in fd.query_directory(search_pattern, FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION):
@@ -748,7 +742,7 @@ def _scandir(path: str, search_pattern: str = "*", **kwargs: t.Any) -> t.Generat
                 file_name=filename,
             )
 
-            dir_entry = SMBDirEntry(SMBRawIO(rf"{path}\{filename}", **kwargs), dir_info, **kwargs)
+            dir_entry = SMBDirEntry(SMBRawIO(rf"{path}\{filename}", **kwargs), dir_info)
             yield dir_entry
 
 
@@ -1430,14 +1424,11 @@ class SMBDirEntry:
         self,
         raw,
         dir_info: SMBDirEntryInformation,
-        connection_cache=None,
-        **kwargs,
     ):
         self._smb_raw = raw
         self._dir_info = dir_info
         self._stat = None
         self._lstat = None
-        self._kwargs = {**_session_kwargs(kwargs), "connection_cache": connection_cache}
 
     def __str__(self):
         return f"<{self.__class__.__name__}: {self.name!r}>"
@@ -1549,16 +1540,16 @@ class SMBDirEntry:
         if follow_symlinks:
             if not self._stat:
                 if self.is_symlink():
-                    self._stat = stat(self.path, **self._kwargs)
+                    self._stat = stat(self.path, **self._smb_raw._kwargs)
                 else:
                     # Because it's not a symlink lstat will be the same as stat so set both.
                     if self._lstat is None:
-                        self._lstat = lstat(self._smb_raw.name, **self._kwargs)
+                        self._lstat = lstat(self._smb_raw.name, **self._smb_raw._kwargs)
                     self._stat = self._lstat
             return self._stat
         else:
             if not self._lstat:
-                self._lstat = lstat(self.path, **self._kwargs)
+                self._lstat = lstat(self.path, **self._smb_raw._kwargs)
             return self._lstat
 
     @classmethod
@@ -1586,7 +1577,7 @@ class SMBDirEntry:
             file_name=path.split("\\")[-1],
         )
 
-        dir_entry = cls(SMBRawIO(path, **kwargs), dir_info, **kwargs)
+        dir_entry = cls(SMBRawIO(path, **kwargs), dir_info)
         dir_entry._stat = file_stat
         return dir_entry
 

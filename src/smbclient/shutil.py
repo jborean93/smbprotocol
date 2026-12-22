@@ -12,7 +12,6 @@ import sys
 from smbclient._io import SMBFileTransaction, SMBRawIO, query_info, set_info
 from smbclient._os import (
     SMBDirEntry,
-    _session_kwargs,
 )
 from smbclient._os import copyfile as smbclient_copyfile
 from smbclient._os import (
@@ -64,6 +63,12 @@ def _join_local_or_remote_path(path, *paths):
         return ntpath.join(path, *paths)
     else:
         return os.path.join(path, *paths)
+
+
+def _session_kwargs(kwargs):
+    # copystat() sets its own open parameters, so only pass on the session arguments.
+    open_params = ("mode", "share_access", "desired_access", "file_attributes", "create_options")
+    return {k: v for k, v in kwargs.items() if k not in open_params}
 
 
 def copy(src, dst, follow_symlinks=True, **kwargs):
