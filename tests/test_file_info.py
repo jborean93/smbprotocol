@@ -29,7 +29,6 @@ from smbprotocol.structure import DateTimeField
 
 
 class TestFileBasicInformation:
-
     def test_parse_message(self):
         data = (
             b"\x00\xf2\xc4\x22\x2d\x1c\xdb\x01"
@@ -54,7 +53,7 @@ class TestFileBasicInformation:
 
 
 class TestFileNameInformation:
-    DATA = b"\x08\x00\x00\x00" b"\x63\x00\x61\x00\x66\x00\xe9\x00"
+    DATA = b"\x08\x00\x00\x00\x63\x00\x61\x00\x66\x00\xe9\x00"
 
     def test_create_message(self):
         message = FileNameInformation()
@@ -412,7 +411,7 @@ class TestFileFullDirectoryInformation:
 
 
 class TestFileFullEaInformation:
-    DATA = b"\x14\x00\x00\x00" b"\x00" b"\x04" b"\x04\x00" b"\x43\x41\x46\xe9\x00" b"\x63\x61\x66\xe9"
+    DATA = b"\x14\x00\x00\x00\x00\x04\x04\x00\x43\x41\x46\xe9\x00\x63\x61\x66\xe9"
 
     def test_create_message(self):
         message = FileFullEaInformation()
@@ -441,7 +440,7 @@ class TestFileFullEaInformation:
 
 
 class TestFileGetEaInformation:
-    DATA = b"\x14\x00\x00\x00" b"\x04" b"\x43\x41\x46\xe9\x00"
+    DATA = b"\x14\x00\x00\x00\x04\x43\x41\x46\xe9\x00"
 
     def test_create_message(self):
         message = FileGetEaInformation()
@@ -729,14 +728,7 @@ class TestFileStandardInformation:
         message["delete_pending"] = True
         message["directory"] = False
 
-        expected = (
-            b"\x40\xe2\x01\x00\x00\x00\x00\x00"
-            b"\x3a\xe2\x01\x00\x00\x00\x00\x00"
-            b"\x20\x00\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x00\x00"
-        )
+        expected = b"\x40\xe2\x01\x00\x00\x00\x00\x00\x3a\xe2\x01\x00\x00\x00\x00\x00\x20\x00\x00\x00\x01\x00\x00\x00"
 
         actual = message.pack()
         assert len(message) == 24
@@ -744,14 +736,7 @@ class TestFileStandardInformation:
 
     def test_parse_message(self):
         actual = FileStandardInformation()
-        data = (
-            b"\x40\xe2\x01\x00\x00\x00\x00\x00"
-            b"\x3a\xe2\x01\x00\x00\x00\x00\x00"
-            b"\x20\x00\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x00\x00"
-        )
+        data = b"\x40\xe2\x01\x00\x00\x00\x00\x00\x3a\xe2\x01\x00\x00\x00\x00\x00\x20\x00\x00\x00\x01\x00\x00\x00"
 
         data = actual.unpack(data)
         assert len(actual) == 24
@@ -777,7 +762,7 @@ class TestFileFsObjectInformation:
 
     def test_create_message(self):
         message = FileFsObjectIdInformation()
-        message["object_id"] = b"\x01\x02\x03\x04\x05\x06\x07\x08" b"\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+        message["object_id"] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
 
         actual = message.pack()
         assert len(message) == 64
@@ -797,14 +782,7 @@ class TestFileFsObjectInformation:
 
 
 class TestFileFsVolumeInformation:
-    DATA = (
-        b"\x00\x80\x3e\xd5\xde\xb1\x9d\x01"
-        b"\x0a\x00\x00\x00"
-        b"\x08\x00\x00\x00"
-        b"\x00"
-        b"\x00"
-        b"\x63\x00\x61\x00\x66\x00\xe9\x00"
-    )
+    DATA = b"\x00\x80\x3e\xd5\xde\xb1\x9d\x01\x0a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x63\x00\x61\x00\x66\x00\xe9\x00"
 
     def test_create_message(self):
         message = FileFsVolumeInformation()

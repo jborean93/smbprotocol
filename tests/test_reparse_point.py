@@ -25,7 +25,7 @@ class TestReparseTags:
 
 
 class TestReparseDataBuffer:
-    DATA = b"\x0c\x00\x00\xa0" b"\x04\x00" b"\x00\x00" b"\x01\x02\x03\x04"
+    DATA = b"\x0c\x00\x00\xa0\x04\x00\x00\x00\x01\x02\x03\x04"
 
     def test_create_message(self):
         message = ReparseDataBuffer()

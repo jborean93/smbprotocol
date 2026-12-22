@@ -469,14 +469,14 @@ class TestSMB2CreateQueryMaximalAccessResponse:
     def test_create_message(self):
         message = SMB2CreateQueryMaximalAccessResponse()
         message["maximal_access"] = 2032127
-        expected = b"\x00\x00\x00\x00" b"\xff\x01\x1f\x00"
+        expected = b"\x00\x00\x00\x00\xff\x01\x1f\x00"
         actual = message.pack()
         assert len(message) == 8
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2CreateQueryMaximalAccessResponse()
-        data = b"\x00\x00\x00\x00" b"\xff\x01\x1f\x00"
+        data = b"\x00\x00\x00\x00\xff\x01\x1f\x00"
         data = actual.unpack(data)
         assert len(actual) == 8
         assert data == b""
@@ -793,14 +793,14 @@ class TestSMB2CreateDurableHandleResponseV2:
     def test_create_message(self):
         message = SMB2CreateDurableHandleResponseV2()
         message["timeout"] = 10
-        expected = b"\x0a\x00\x00\x00" b"\x00\x00\x00\x00"
+        expected = b"\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 8
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2CreateDurableHandleResponseV2()
-        data = b"\x0a\x00\x00\x00" b"\x00\x00\x00\x00"
+        data = b"\x0a\x00\x00\x00\x00\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 8
         assert data == b""
@@ -812,14 +812,14 @@ class TestSMB2CreateAppInstanceId:
     def test_create_message(self):
         message = SMB2CreateAppInstanceId()
         message["app_instance_id"] = b"\xff" * 16
-        expected = b"\x14\x00" b"\x00\x00" b"\xff\xff\xff\xff\xff\xff\xff\xff" b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        expected = b"\x14\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         actual = message.pack()
         assert len(message) == 20
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2CreateAppInstanceId()
-        data = b"\x14\x00" b"\x00\x00" b"\xff\xff\xff\xff\xff\xff\xff\xff" b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        data = b"\x14\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         data = actual.unpack(data)
         assert len(actual) == 20
         assert data == b""
@@ -1067,26 +1067,14 @@ class TestSMB2CreateAppInstanceVersion:
         message = SMB2CreateAppInstanceVersion()
         message["app_instance_version_high"] = 10
         message["app_instance_version_low"] = 10
-        expected = (
-            b"\x18\x00"
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-        )
+        expected = b"\x18\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2CreateAppInstanceVersion()
-        data = (
-            b"\x18\x00"
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-        )
+        data = b"\x18\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 24
         assert data == b""

@@ -21,7 +21,7 @@ class TestSIDPacket:
         sid = "S-1-1-0"
         message = SIDPacket()
         message.from_string(sid)
-        expected = b"\x01" b"\x01" b"\x00\x00" b"\x00\x00\x00\x01" b"\x00\x00\x00\x00"
+        expected = b"\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 12
         assert actual == expected
@@ -65,7 +65,7 @@ class TestSIDPacket:
 
     def test_parse_message(self):
         actual = SIDPacket()
-        data = b"\x01" b"\x01" b"\x00\x00" b"\x00\x00\x00\x01" b"\x00\x00\x00\x00"
+        data = b"\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 12
         assert str(actual) == "S-1-1-0"
@@ -116,34 +116,14 @@ class TestAccessAllowedAce:
         message = AccessAllowedAce()
         message["mask"] = 2032127
         message["sid"] = sid
-        expected = (
-            b"\x00"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        expected = b"\x00\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 20
         assert actual == expected
 
     def test_parse_message(self):
         actual = AccessAllowedAce()
-        data = (
-            b"\x00"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        data = b"\x00\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 20
         assert data == b""
@@ -162,34 +142,14 @@ class TestAccessDeniedAce:
         message = AccessDeniedAce()
         message["mask"] = 2032127
         message["sid"] = sid
-        expected = (
-            b"\x01"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        expected = b"\x01\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 20
         assert actual == expected
 
     def test_parse_message(self):
         actual = AccessDeniedAce()
-        data = (
-            b"\x01"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        data = b"\x01\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 20
         assert data == b""
@@ -208,34 +168,14 @@ class TestSystemAuditAce:
         message = SystemAuditAce()
         message["mask"] = 2032127
         message["sid"] = sid
-        expected = (
-            b"\x02"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        expected = b"\x02\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 20
         assert actual == expected
 
     def test_parse_message(self):
         actual = SystemAuditAce()
-        data = (
-            b"\x02"
-            b"\x00"
-            b"\x14\x00"
-            b"\xff\x01\x1f\x00"
-            b"\x01"
-            b"\x01"
-            b"\x00\x00"
-            b"\x00\x00\x00\x01"
-            b"\x00\x00\x00\x00"
-        )
+        data = b"\x02\x00\x14\x00\xff\x01\x1f\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 20
         assert data == b""
@@ -373,7 +313,7 @@ class TestAclPacket:
         assert str(aces[1]["sid"].get_value()) == "S-1-5-21-3242954042-3778974373-1659123385-1104"
 
         assert isinstance(aces[2], bytes)
-        assert aces[2] == b"\x05\x00\x14\x00\x00\x00\x00\x00" b"\x01\x01\x00\x00\x00\x00\x00\x01" b"\x00\x00\x00\x00"
+        assert aces[2] == b"\x05\x00\x14\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
 
 
 class TestSMB2SDBuffer:
