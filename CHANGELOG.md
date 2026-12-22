@@ -16,6 +16,8 @@
   * A server could previously return a name like `../../file` or an absolute path which `smbclient.shutil.copytree` would write to outside of the local destination directory, the names were also returned as is by `smbclient.listdir`, `smbclient.scandir`, and `smbclient.walk`
   * The listing now fails with an `SMBOSError` with `errno.EINVAL` that contains the name when one is encountered
   * Windows servers could not return such names, Samba servers could have `\` or `:` if `mangled names = no` but attempting to perform an operation on these names would then fail
+* Fix `smbclient.scandir` entries and `smbclient.shutil.copytree` not using all the session kwargs provided by the caller, such as `port`, `username`, and `password`
+  * Calling `stat()` on an entry, or `is_dir()` and `is_file()` on a symlink entry, and the `copystat` calls in `copytree` would previously connect with the default port and credentials
 
 ## 1.17.0 - 2026-07-07
 
