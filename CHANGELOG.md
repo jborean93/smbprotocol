@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.18.0 - TBD
+## 1.18.0 - 2026-12-23
 
 * Enforce signature or encryption checks on server responses based on negotiated session
   * Responses are now required to be signed when the session requires signing or the request was signed, regardless of the signed flag in the response header
