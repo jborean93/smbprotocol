@@ -43,9 +43,7 @@ test = [
     "pytest-mock",
 ]
 lint = [
-    "black >= 26.12.0",
-    "isort >= 9.0.2",
-    "pre-commit",
+    "ruff >= 0.16.4",
 ]
 dev = [
     {include-group = "test"},
@@ -55,25 +53,19 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.black]
+[tool.ruff]
 line-length = 120
-include = '\.pyi?$'
-exclude = '''
-/(
-    \.git
-  | \.hg
-  | \.mypy_cache
-  | \.tox
-  | \.venv
-  | _build
-  | buck-out
-  | build
-  | dist
-)/
-'''
+extend-exclude = [
+    "*.md",
+]
 
-[tool.isort]
-profile = "black"
+[tool.ruff.lint]
+select = [
+    "I",  # isort
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["smbclient", "smbprotocol"]
 
 [tool.pytest.ini_options]
 testpaths = "tests"

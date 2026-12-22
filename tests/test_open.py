@@ -481,26 +481,14 @@ class TestSMB2CloseRequest:
         message = SMB2CloseRequest()
         message["flags"].set_flag(CloseFlags.SMB2_CLOSE_FLAG_POSTQUERY_ATTRIB)
         message["file_id"] = b"\xff" * 16
-        expected = (
-            b"\x18\x00"
-            b"\x01\x00"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        )
+        expected = b"\x18\x00\x01\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         actual = message.pack()
         assert len(actual) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2CloseRequest()
-        data = (
-            b"\x18\x00"
-            b"\x01\x00"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        )
+        data = b"\x18\x00\x01\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         actual.unpack(data)
         assert len(actual) == 24
         assert actual["structure_size"].get_value() == 24
@@ -564,26 +552,14 @@ class TestSMB2FlushRequest:
     def test_create_message(self):
         message = SMB2FlushRequest()
         message["file_id"] = b"\xff" * 16
-        expected = (
-            b"\x18\x00"
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        )
+        expected = b"\x18\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2FlushRequest()
-        data = (
-            b"\x18\x00"
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        )
+        data = b"\x18\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
         actual.unpack(data)
         assert len(actual) == 24
         assert actual["structure_size"].get_value() == 24
@@ -595,14 +571,14 @@ class TestSMB2FlushRequest:
 class TestSMB2FlushResponse:
     def test_create_message(self):
         message = SMB2FlushResponse()
-        expected = b"\x04\x00" b"\x00\x00"
+        expected = b"\x04\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 4
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2FlushResponse()
-        data = b"\x04\x00" b"\x00\x00"
+        data = b"\x04\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 4
         assert actual["structure_size"].get_value() == 4
@@ -739,18 +715,14 @@ class TestSMB2ReadResponse:
         message["data_offset"] = 80
         message["data_length"] = 4
         message["buffer"] = b"\x01\x02\x03\x04"
-        expected = (
-            b"\x11\x00" b"\x50" b"\x00" b"\x04\x00\x00\x00" b"\x00\x00\x00\x00" b"\x00\x00\x00\x00" b"\x01\x02\x03\x04"
-        )
+        expected = b"\x11\x00\x50\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04"
         actual = message.pack()
         assert len(message) == 20
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2ReadResponse()
-        data = (
-            b"\x11\x00" b"\x50" b"\x00" b"\x04\x00\x00\x00" b"\x00\x00\x00\x00" b"\x00\x00\x00\x00" b"\x01\x02\x03\x04"
-        )
+        data = b"\x11\x00\x50\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04"
         actual.unpack(data)
         assert len(actual) == 20
         assert actual["structure_size"].get_value() == 17
@@ -887,14 +859,14 @@ class TestSMB2WriteResponse:
     def test_create_message(self):
         message = SMB2WriteResponse()
         message["count"] = 58040
-        expected = b"\x11\x00" b"\x00\x00" b"\xb8\xe2\x00\x00" b"\x00\x00\x00\x00" b"\x00\x00" b"\x00\x00"
+        expected = b"\x11\x00\x00\x00\xb8\xe2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 16
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2WriteResponse()
-        data = b"\x11\x00" b"\x00\x00" b"\xb8\xe2\x00\x00" b"\x00\x00\x00\x00" b"\x00\x00" b"\x00\x00"
+        data = b"\x11\x00\x00\x00\xb8\xe2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 16
         assert actual["structure_size"].get_value() == 17
@@ -909,7 +881,7 @@ class TestSMB2QueryDirectoryRequest:
     def test_create_message(self):
         message = SMB2QueryDirectoryRequest()
         message["file_information_class"] = FileInformationClass.FILE_NAMES_INFORMATION
-        message["file_id"] = b"\xb6\x73\xe4\x65\x00\x00\x00\x00" b"\x68\xbd\xa1\xce\x00\x00\x00\x00"
+        message["file_id"] = b"\xb6\x73\xe4\x65\x00\x00\x00\x00\x68\xbd\xa1\xce\x00\x00\x00\x00"
         message["output_buffer_length"] = 65536
         message["buffer"] = "*".encode("utf-16-le")
         expected = (
@@ -949,7 +921,7 @@ class TestSMB2QueryDirectoryRequest:
         assert actual["file_information_class"].get_value() == FileInformationClass.FILE_NAMES_INFORMATION
         assert actual["flags"].get_value() == 0
         assert actual["file_index"].get_value() == 0
-        assert actual["file_id"].get_value() == b"\xb6\x73\xe4\x65\x00\x00\x00\x00" b"\x68\xbd\xa1\xce\x00\x00\x00\x00"
+        assert actual["file_id"].get_value() == b"\xb6\x73\xe4\x65\x00\x00\x00\x00\x68\xbd\xa1\xce\x00\x00\x00\x00"
         assert actual["file_name_offset"].get_value() == 96
         assert actual["file_name_length"].get_value() == 2
         assert actual["output_buffer_length"].get_value() == 65536
@@ -959,34 +931,22 @@ class TestSMB2QueryDirectoryRequest:
 class TestSMB2QueryDirectoryResponse:
     def test_create_message(self):
         message = SMB2QueryDirectoryResponse()
-        message["buffer"] = b"\x10\x00\x00\x00\x00\x00\x00\x00" b"\x02\x00\x00\x00\x2e\x00\x00\x00"
-        expected = (
-            b"\x09\x00"
-            b"\x48\x00"
-            b"\x10\x00\x00\x00"
-            b"\x10\x00\x00\x00\x00\x00\x00\x00"
-            b"\x02\x00\x00\x00\x2e\x00\x00\x00"
-        )
+        message["buffer"] = b"\x10\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x2e\x00\x00\x00"
+        expected = b"\x09\x00\x48\x00\x10\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x2e\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2QueryDirectoryResponse()
-        data = (
-            b"\x09\x00"
-            b"\x48\x00"
-            b"\x10\x00\x00\x00"
-            b"\x10\x00\x00\x00\x00\x00\x00\x00"
-            b"\x02\x00\x00\x00\x2e\x00\x00\x00"
-        )
+        data = b"\x09\x00\x48\x00\x10\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x2e\x00\x00\x00"
         data = actual.unpack(data)
         assert len(actual) == 24
         assert data == b""
         assert actual["structure_size"].get_value() == 9
         assert actual["output_buffer_offset"].get_value() == 72
         assert actual["output_buffer_length"].get_value() == 16
-        assert actual["buffer"].get_value() == b"\x10\x00\x00\x00\x00\x00\x00\x00" b"\x02\x00\x00\x00\x2e\x00\x00\x00"
+        assert actual["buffer"].get_value() == b"\x10\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x2e\x00\x00\x00"
 
 
 class TestSMB2QueryInfoRequest:
@@ -1040,7 +1000,7 @@ class TestSMB2QueryInfoResponse:
     def test_create_message(self):
         message = SMB2QueryInfoResponse()
         message["buffer"] = b"\x01\x02\x03\x04"
-        expected = b"\x09\x00" b"\x48\x00" b"\x04\x00\x00\x00" b"\x01\x02\x03\x04"
+        expected = b"\x09\x00\x48\x00\x04\x00\x00\x00\x01\x02\x03\x04"
 
         actual = message.pack()
         assert len(message) == 12
@@ -1048,7 +1008,7 @@ class TestSMB2QueryInfoResponse:
 
     def test_parse_message(self):
         actual = SMB2QueryInfoResponse()
-        data = b"\x09\x00" b"\x48\x00" b"\x04\x00\x00\x00" b"\x01\x02\x03\x04"
+        data = b"\x09\x00\x48\x00\x04\x00\x00\x00\x01\x02\x03\x04"
         data = actual.unpack(data)
         assert len(actual) == 12
         assert data == b""
@@ -1106,7 +1066,7 @@ class TestSMB2QueryInfoResponse:
         assert actual[2]["flags"].get_value() == 0
         assert actual[2]["ea_name_length"].get_value() == 13
         assert actual[2]["ea_value_length"].get_value() == 4
-        assert actual[2]["ea_name"].get_value() == b"\x45\x4e\x44\x20\x41\x54\x54\x52" b"\x49\x42\x55\x54\x45"
+        assert actual[2]["ea_name"].get_value() == b"\x45\x4e\x44\x20\x41\x54\x54\x52\x49\x42\x55\x54\x45"
         assert actual[2]["ea_value"].get_value() == b"\x00\x01\x02\x03"
 
 
@@ -1240,14 +1200,14 @@ class TestSMB2LockRequest:
 class TestSMB2LockResponse:
     def test_create_message(self):
         message = SMB2LockResponse()
-        expected = b"\x04\x00" b"\x00\x00"
+        expected = b"\x04\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 4
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2LockResponse()
-        data = b"\x04\x00" b"\x00\x00"
+        data = b"\x04\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 4
         assert actual["structure_size"].get_value() == 4
@@ -2290,10 +2250,11 @@ class TestOpen:
 
             with pytest.raises(SMBException) as exc:
                 open.read(0, connection.max_read_size + 1)
-            assert (
-                str(exc.value) == "The requested read length %d is "
-                "greater than the maximum negotiated "
-                "read size %d" % (connection.max_read_size + 1, connection.max_read_size)
+            assert str(
+                exc.value
+            ) == "The requested read length %d is greater than the maximum negotiated read size %d" % (
+                connection.max_read_size + 1,
+                connection.max_read_size,
             )
         finally:
             connection.disconnect(True)
@@ -2319,10 +2280,11 @@ class TestOpen:
 
             with pytest.raises(SMBException) as exc:
                 open.write(b"\x00" * (connection.max_write_size + 1), 0)
-            assert (
-                str(exc.value) == "The requested write length %d is "
-                "greater than the maximum negotiated "
-                "write size %d" % (connection.max_write_size + 1, connection.max_write_size)
+            assert str(
+                exc.value
+            ) == "The requested write length %d is greater than the maximum negotiated write size %d" % (
+                connection.max_write_size + 1,
+                connection.max_write_size,
             )
         finally:
             connection.disconnect(True)

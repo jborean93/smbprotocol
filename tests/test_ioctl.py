@@ -195,24 +195,14 @@ class TestSMB2SrvCopyChunk:
         message["source_offset"] = 1234
         message["target_offset"] = 5678
         message["length"] = 10
-        expected = (
-            b"\xd2\x04\x00\x00\x00\x00\x00\x00"
-            b"\x2e\x16\x00\x00\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-        )
+        expected = b"\xd2\x04\x00\x00\x00\x00\x00\x00\x2e\x16\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2SrvCopyChunk()
-        data = (
-            b"\xd2\x04\x00\x00\x00\x00\x00\x00"
-            b"\x2e\x16\x00\x00\x00\x00\x00\x00"
-            b"\x0a\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-        )
+        data = b"\xd2\x04\x00\x00\x00\x00\x00\x00\x2e\x16\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 24
         assert actual["source_offset"].get_value() == 1234
@@ -228,26 +218,14 @@ class TestSMB2SrcReadHashRequest:
         message["hash_retrieval_type"] = HashRetrievalType.SRV_HASH_RETRIEVE_FILE_BASED
         message["length"] = 10
         message["offset"] = 10
-        expected = (
-            b"\x01\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x0a\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-        )
+        expected = b"\x01\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\x0a\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2SrvReadHashRequest()
-        data = (
-            b"\x01\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x0a\x00\x00\x00"
-            b"\x0a\x00\x00\x00\x00\x00\x00\x00"
-        )
+        data = b"\x01\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\x0a\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 24
         assert actual["hash_type"].get_value() == 1
@@ -261,14 +239,14 @@ class TestSMB2SrvNetworkResiliencyRequest:
     def test_create_message(self):
         message = SMB2SrvNetworkResiliencyRequest()
         message["timeout"] = 100
-        expected = b"\x64\x00\x00\x00" b"\x00\x00\x00\x00"
+        expected = b"\x64\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 8
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2SrvNetworkResiliencyRequest()
-        data = b"\x64\x00\x00\x00" b"\x00\x00\x00\x00"
+        data = b"\x64\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 8
         assert actual["timeout"].get_value() == 100
@@ -380,14 +358,14 @@ class TestSMB2SrvCopyChunkResponse:
         message["chunks_written"] = 2
         message["chunk_bytes_written"] = 10
         message["total_bytes_written"] = 10
-        expected = b"\x02\x00\x00\x00" b"\x0a\x00\x00\x00" b"\x0a\x00\x00\x00"
+        expected = b"\x02\x00\x00\x00\x0a\x00\x00\x00\x0a\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 12
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2SrvCopyChunkResponse()
-        data = b"\x02\x00\x00\x00" b"\x0a\x00\x00\x00" b"\x0a\x00\x00\x00"
+        data = b"\x02\x00\x00\x00\x0a\x00\x00\x00\x0a\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 12
         assert actual["chunks_written"].get_value() == 2
@@ -400,14 +378,14 @@ class TestSMB2SrvSnapshotArray:
         message = SMB2SrvSnapshotArray()
         message["snapshot_array_size"] = 2
         message["snapshots"] = b"\x00\x00\x00\x00"
-        expected = b"\x00\x00\x00\x00" b"\x00\x00\x00\x00" b"\x02\x00\x00\x00" b"\x00\x00\x00\x00"
+        expected = b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 16
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2SrvSnapshotArray()
-        data = b"\x00\x00\x00\x00" b"\x00\x00\x00\x00" b"\x02\x00\x00\x00" b"\x00\x00\x00\x00"
+        data = b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 16
         assert actual["number_of_snapshots"].get_value() == 0
@@ -554,7 +532,7 @@ class TestSockAddrStorage:
         sock_addr = SockAddrIn()
         sock_addr.set_ipaddress("10.0.2.15")
         message["buffer"] = sock_addr
-        expected = b"\x02\x00" b"\x00\x00" b"\x0a\x00\x02\x0f" b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        expected = b"\x02\x00\x00\x00\x0a\x00\x02\x0f\x00\x00\x00\x00\x00\x00\x00\x00"
         expected += b"\x00" * 112
         actual = message.pack()
         assert len(message) == 128
@@ -581,7 +559,7 @@ class TestSockAddrStorage:
 
     def test_parse_message_ipv4(self):
         actual = SockAddrStorage()
-        data = b"\x02\x00" b"\x00\x00" b"\x0a\x00\x02\x0f" b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        data = b"\x02\x00\x00\x00\x0a\x00\x02\x0f\x00\x00\x00\x00\x00\x00\x00\x00"
         data += b"\x00" * 112
         actual.unpack(data)
         assert len(actual) == 128
@@ -613,7 +591,7 @@ class TestSockAddrIn:
     def test_create_message(self):
         message = SockAddrIn()
         message.set_ipaddress("10.0.2.15")
-        expected = b"\x00\x00" b"\x0a\x00\x02\x0f" b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        expected = b"\x00\x00\x0a\x00\x02\x0f\x00\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 14
         assert actual == expected
@@ -621,14 +599,14 @@ class TestSockAddrIn:
     def test_create_message_subnet(self):
         message = SockAddrIn()
         message.set_ipaddress("255.255.255.255")
-        expected = b"\x00\x00" b"\xff\xff\xff\xff" b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        expected = b"\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00"
         actual = message.pack()
         assert len(message) == 14
         assert actual == expected
 
     def test_parse_message(self):
         actual = SockAddrIn()
-        data = b"\x00\x00" b"\x0a\x00\x02\x0f" b"\x00\x00\x00\x00\x00\x00\x00\x00"
+        data = b"\x00\x00\x0a\x00\x02\x0f\x00\x00\x00\x00\x00\x00\x00\x00"
         actual.unpack(data)
         assert len(actual) == 14
         assert actual["port"].get_value() == 0
@@ -642,11 +620,7 @@ class TestSockAddrIn6:
         message = SockAddrIn6()
         message.set_ipaddress("fe80:0000:0000:0000:894a:2dbc:1d9c:2da1")
         expected = (
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\xfe\x80\x00\x00\x00\x00\x00\x00"
-            b"\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1"
-            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\xfe\x80\x00\x00\x00\x00\x00\x00\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1\x00\x00\x00\x00"
         )
         actual = message.pack()
         assert len(message) == 26
@@ -661,20 +635,13 @@ class TestSockAddrIn6:
     def test_parse_message(self):
         actual = SockAddrIn6()
         data = (
-            b"\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\xfe\x80\x00\x00\x00\x00\x00\x00"
-            b"\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1"
-            b"\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\xfe\x80\x00\x00\x00\x00\x00\x00\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1\x00\x00\x00\x00"
         )
         actual.unpack(data)
         assert len(actual) == 26
         assert actual["port"].get_value() == 0
         assert actual["flow_info"].get_value() == 0
-        assert (
-            actual["ipv6_address"].get_value() == b"\xfe\x80\x00\x00\x00\x00\x00\x00"
-            b"\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1"
-        )
+        assert actual["ipv6_address"].get_value() == b"\xfe\x80\x00\x00\x00\x00\x00\x00\x89\x4a\x2d\xbc\x1d\x9c\x2d\xa1"
         assert actual["scope_id"].get_value() == 0
         assert actual.get_ipaddress() == "fe80:0000:0000:0000:894a:2dbc:1d9c:2da1"
 
@@ -686,26 +653,14 @@ class TestSMB2ValidateNegotiateInfoResponse:
         message["guid"] = b"\xff" * 16
         message["security_mode"] = 0
         message["dialect"] = Dialects.SMB_3_0_2
-        expected = (
-            b"\x08\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00"
-            b"\x02\x03"
-        )
+        expected = b"\x08\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x02\x03"
         actual = message.pack()
         assert len(message) == 24
         assert actual == expected
 
     def test_parse_message(self):
         actual = SMB2ValidateNegotiateInfoResponse()
-        data = (
-            b"\x08\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00"
-            b"\x02\x03"
-        )
+        data = b"\x08\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x02\x03"
         actual.unpack(data)
         assert len(actual) == 24
         assert actual["capabilities"].get_value() == 8

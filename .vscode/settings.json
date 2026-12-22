@@ -1,5 +1,4 @@
 {
-    "black-formatter.importStrategy": "fromEnvironment",
     "editor.formatOnSave": true,
     "editor.rulers": [
         80,
@@ -7,7 +6,6 @@
     ],
     "files.trimTrailingWhitespace": true,
     "editor.trimAutoWhitespace": true,
-    "isort.importStrategy": "fromEnvironment",
     "python.testing.pytestArgs": [
         "tests",
         "-vv"
@@ -15,7 +13,7 @@
     "python.testing.unittestEnabled": false,
     "python.testing.pytestEnabled": true,
     "[python]": {
-        "editor.defaultFoldingRangeProvider": "ms-python.black-formatter",
+        "editor.defaultFormatter": "charliermarsh.ruff",
         "editor.codeActionsOnSave": {
             "source.organizeImports": "explicit"
         },
