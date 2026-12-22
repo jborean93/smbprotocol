@@ -65,12 +65,6 @@ def _join_local_or_remote_path(path, *paths):
         return os.path.join(path, *paths)
 
 
-def _session_kwargs(kwargs):
-    # copystat() sets its own open parameters, so only pass on the session arguments.
-    open_params = ("mode", "share_access", "desired_access", "file_attributes", "create_options")
-    return {k: v for k, v in kwargs.items() if k not in open_params}
-
-
 def copy(src, dst, follow_symlinks=True, **kwargs):
     """
     Copies the file src to the file or directory dst. If dst specified a directory, the file will be copied into dst
@@ -344,7 +338,7 @@ def copytree(
                 link_target = readlink(src_path, **kwargs)
                 if symlinks:
                     symlink(link_target, dst_path, **kwargs)
-                    copystat(src_path, dst_path, follow_symlinks=False, **_session_kwargs(kwargs))
+                    copystat(src_path, dst_path, follow_symlinks=False, **dir_entry._smb_raw._kwargs)
                     continue
                 else:
                     # Manually override the dir_entry with a new one that is the link target and copy that below.
@@ -379,7 +373,10 @@ def copytree(
             errors.append((src_path, dst_path, str(err)))
 
     try:
-        copystat(src, dst, **_session_kwargs(kwargs))
+        if is_remote_path(src) or is_remote_path(dst):
+            # There may be no dir_entry to read these from, src can be empty or a local path.
+            kwargs = SMBRawIO(src if is_remote_path(src) else dst, **kwargs)._kwargs
+        copystat(src, dst, **kwargs)
     except OSError as err:
         errors.append((src, dst, str(err)))
 

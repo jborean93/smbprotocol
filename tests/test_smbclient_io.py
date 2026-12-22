@@ -272,3 +272,11 @@ def test_copytree_copystat_uses_copytree_kwargs(mocker, symlinks):
             0, mocker.call(r"\\server\share\src\link", r"\\server\share\dst\link", follow_symlinks=False, **kwargs)
         )
     assert mock_copystat.call_args_list == expected
+
+
+def test_copytree_local_to_local_with_kwargs(tmp_path):
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+
+    smbclient.shutil.copytree(str(tmp_path / "src"), str(tmp_path / "dst"), username="user", port=8445)
+
+    assert (tmp_path / "dst" / "sub").is_dir()
