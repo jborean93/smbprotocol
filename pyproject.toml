@@ -60,9 +60,17 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
+# Listed explicitly so ruff upgrades don't change the rule set.
 select = [
+    "E4",  # pycodestyle imports
+    "E7",  # pycodestyle statements
+    "E9",  # pycodestyle runtime errors
+    "F",  # pyflakes
     "I",  # isort
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"src/smbclient/__init__.py" = ["F401"]  # Public re-exports
 
 [tool.ruff.lint.isort]
 known-first-party = ["smbclient", "smbprotocol"]
