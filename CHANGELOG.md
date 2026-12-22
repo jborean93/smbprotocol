@@ -1,5 +1,7 @@
 # Changelog
 
+## 1.19.0 - TBD
+
 ## 1.18.0 - 2026-12-23
 
 * Enforce signature or encryption checks on server responses based on negotiated session
