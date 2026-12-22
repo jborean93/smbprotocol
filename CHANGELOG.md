@@ -2,6 +2,10 @@
 
 ## 1.18.0 - TBD
 
+* Enforce signature or encryption checks on server responses based on negotiated session
+  * Responses are now required to be signed when the session requires signing or the request was signed, regardless of the signed flag in the response header
+  * Responses to encrypted requests are now required to be encrypted
+  * Responses whose command does not match the request are now rejected
 * Drop support for Python 3.10, minimum version is now 3.11
 * Added support for Python 3.15
 * Detect symlink loops and limit symlink redirection to 63 links when opening a path, these now raise the new `SMBSymlinkLoopError`, a subclass of `SMBLinkRedirectionError`, rather than hitting Python's recursion limit

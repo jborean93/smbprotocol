@@ -1214,22 +1214,39 @@ class Connection:
         :param header: The SMB2Header that will have its signature verified against the signing key specified.
         :param session_id: The Session Id to denote what session security verifies the message.
         :param force: Force verification of the header even if it does not match the criteria required in normal
-            scenarios.
+            scenarios. This is used for the final SESSION_SETUP response which can only be verified once the
+            session signing key has been derived.
         """
         message_id = header["message_id"].get_value()
         flags = header["flags"]
         status = header["status"].get_value()
         command = header["command"].get_value()
 
-        if not force and (
-            message_id == 0xFFFFFFFFFFFFFFFF
-            or not flags.has_flag(Smb2Flags.SMB2_FLAGS_SIGNED)
-            or status == NtStatus.STATUS_PENDING
-            or command == Commands.SMB2_SESSION_SETUP
-        ):
-            return
-
         session = self.session_table.get(session_id, None)
+        if not force:
+            # Unsolicited messages and interim responses are not signed (MS-SMB2 3.2.5.1.3 and 3.3.4.2). The
+            # SESSION_SETUP responses are verified once the signing key is known in Session.connect() with force=True.
+            if (
+                message_id == 0xFFFFFFFFFFFFFFFF
+                or status == NtStatus.STATUS_PENDING
+                or command == Commands.SMB2_SESSION_SETUP
+            ):
+                return
+
+            # The SIGNED flag in the response cannot be trusted to decide whether to verify the signature as it can
+            # be cleared by a tampered response. MS-SMB2 3.2.5.1.3 requires verification when
+            # Session.SigningRequired is TRUE regardless of that flag. The spec also says the server SHOULD sign the
+            # response to a signed request (3.3.4.1.1), we require that so a signed request sent on a session that
+            # does not require signing, like FSCTL_VALIDATE_NEGOTIATE_INFO, cannot have its response stripped of the
+            # signature.
+            request = self.outstanding_requests.get(message_id, None)
+            if not (
+                flags.has_flag(Smb2Flags.SMB2_FLAGS_SIGNED)
+                or (request and request.signed)
+                or (session and session.signing_required)
+            ):
+                return
+
         if session is None:
             raise SMBException(f"Failed to find session {session_id} for message verification")
 
@@ -1332,7 +1349,8 @@ class Connection:
             if i != 0 and related:
                 header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_RELATED_OPERATIONS)
 
-            if force_signature or (session and session.signing_required and session.signing_key):
+            signed = bool(force_signature or (session and session.signing_required and session.signing_key))
+            if signed:
                 header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SIGNED)
                 b_header = header.pack() + padding
                 signature = self._generate_signature(b_header, session.signing_key, current_id, False, message.COMMAND)
@@ -1350,6 +1368,7 @@ class Connection:
                 request = self.outstanding_requests[header["message_id"].get_value()]
             else:
                 request = Request(header, type(message), self, session_id=session_id)
+                request.signed = signed
                 self.outstanding_requests[header["message_id"].get_value()] = request
 
             # Make sure the preauth integrity values are updated for a negotiate or session setup message.
@@ -1366,6 +1385,8 @@ class Connection:
 
         if session and session.encrypt_data or tree and tree.encrypt_data:
             send_data = self._encrypt(send_data, session)
+            for req in requests:
+                req.encrypted = True
 
         self._check_worker_running()
         self.transport.send(send_data)
@@ -1427,15 +1448,29 @@ class Connection:
                     message_id = header["message_id"].get_value()
                     request = self.outstanding_requests[message_id]
 
+                    # The response header is not trusted until it has been verified so the command must match the
+                    # request it answers. Otherwise a tampered response could claim to be a command that is exempt
+                    # from signature verification.
+                    command = header["command"].get_value()
+                    request_command = request.message["command"].get_value()
+                    if command != request_command:
+                        raise SMBException(
+                            f"Received response with command {command} for request {message_id} with command "
+                            f"{request_command}"
+                        )
+
                     # For SMB2 SESSION_SETUP, the client MUST retrieve SessionId
                     # from SMB2 header of the response. For all other messages,
                     # the client MUST retrieve SessionId from the corresponding
                     # Request.Message.
-                    command = header["command"].get_value()
                     if command == Commands.SMB2_SESSION_SETUP:
                         session_id = header["session_id"].get_value()
                     else:
                         session_id = request.session_id
+
+                    # A request sent encrypted must have an encrypted response.
+                    if request.encrypted and not is_encrypted:
+                        raise SMBException(f"Received unencrypted response for encrypted request {message_id}")
 
                     # No need to waste CPU cycles to verify the signature if we already decrypted the header.
                     if not is_encrypted:
@@ -1771,6 +1806,10 @@ class Request:
 
         # Cannot rely on the message values as it could be a related compound msg which does not set these values.
         self.session_id = session_id
+
+        # Set when the request was sent signed or encrypted, the response must be protected in the same way.
+        self.signed = False
+        self.encrypted = False
 
         self._connection = connection
         self._message_type = message_type  # Used to rehydrate the message data in case it's needed again.

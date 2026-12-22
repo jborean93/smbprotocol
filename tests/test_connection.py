@@ -1583,3 +1583,149 @@ class TestConnection:
             connection.receive(close)
 
         assert len(connection.outstanding_requests) == 0
+
+
+class TestResponseProtection:
+    """Responses must be protected as required by the session, regardless of what the response header claims."""
+
+    SESSION_ID = 1
+    MESSAGE_ID = 5
+    SIGNING_KEY = b"\x01" * 16
+
+    def _connection(self, mocker, signing_required=True):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        connection.dialect = Dialects.SMB_2_1_0
+        connection.supports_multi_credit = True
+        connection.disconnect = mocker.MagicMock()
+
+        session = mocker.MagicMock()
+        session.session_id = self.SESSION_ID
+        session.signing_required = signing_required
+        session.signing_key = self.SIGNING_KEY
+        session.encrypt_data = False
+        connection.session_table[self.SESSION_ID] = session
+
+        return connection
+
+    def _request(self, connection, command=Commands.SMB2_READ, signed=False, encrypted=False):
+        header = SMB2HeaderRequest()
+        header["command"] = command
+        header["message_id"] = self.MESSAGE_ID
+        header["session_id"] = self.SESSION_ID
+        request = Request(header, SMB2Echo, connection, session_id=self.SESSION_ID)
+        request.signed = signed
+        request.encrypted = encrypted
+        connection.outstanding_requests[self.MESSAGE_ID] = request
+        return request
+
+    def _response(self, connection, command=Commands.SMB2_READ, status=0, sign=False, data=b"FORGED"):
+        header = SMB2HeaderResponse()
+        header["command"] = command
+        header["status"] = status
+        header["message_id"] = self.MESSAGE_ID
+        header["session_id"] = self.SESSION_ID
+        header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SERVER_TO_REDIR)
+        header["data"] = data
+        if sign:
+            header["flags"].set_flag(Smb2Flags.SMB2_FLAGS_SIGNED)
+
+        b_header = header.pack()
+        if sign:
+            signature = connection._generate_signature(b_header, self.SIGNING_KEY, self.MESSAGE_ID, True, command)
+            b_header = b_header[:48] + signature + b_header[64:]
+
+        return b_header
+
+    def _process(self, mocker, connection, b_msg):
+        connection.transport = mocker.MagicMock()
+        connection.transport.recv.side_effect = (b_msg, b"")
+        connection._process_message_thread()
+
+    def test_signed_response_accepted(self, mocker):
+        connection = self._connection(mocker)
+        request = self._request(connection)
+        self._process(mocker, connection, self._response(connection, sign=True))
+
+        assert connection._t_exc is None
+        assert request.response["data"].get_value() == b"FORGED"
+
+    def test_unsigned_response_rejected_when_signing_required(self, mocker):
+        connection = self._connection(mocker)
+        request = self._request(connection)
+        self._process(mocker, connection, self._response(connection))
+
+        assert isinstance(connection._t_exc, SMBException)
+        assert "signature could not be verified" in str(connection._t_exc)
+        assert request.response is None
+        assert connection.disconnect.call_count == 1
+
+    def test_unsigned_response_accepted_when_signing_not_required(self, mocker):
+        connection = self._connection(mocker, signing_required=False)
+        request = self._request(connection)
+        self._process(mocker, connection, self._response(connection))
+
+        assert connection._t_exc is None
+        assert request.response is not None
+
+    def test_unsigned_response_to_signed_request_rejected(self, mocker):
+        # Requests like FSCTL_VALIDATE_NEGOTIATE_INFO are signed even if the session does not require signing.
+        connection = self._connection(mocker, signing_required=False)
+        request = self._request(connection, command=Commands.SMB2_IOCTL, signed=True)
+        self._process(mocker, connection, self._response(connection, command=Commands.SMB2_IOCTL))
+
+        assert isinstance(connection._t_exc, SMBException)
+        assert "signature could not be verified" in str(connection._t_exc)
+        assert request.response is None
+
+    def test_signed_response_to_signed_request_accepted(self, mocker):
+        connection = self._connection(mocker, signing_required=False)
+        request = self._request(connection, command=Commands.SMB2_IOCTL, signed=True)
+        self._process(mocker, connection, self._response(connection, command=Commands.SMB2_IOCTL, sign=True))
+
+        assert connection._t_exc is None
+        assert request.response is not None
+
+    def test_verify_signature_direct_unsigned_rejected(self, mocker):
+        # The decision lives in verify_signature so it applies to direct callers, not just the receive thread.
+        connection = self._connection(mocker)
+        self._request(connection)
+        header = SMB2HeaderResponse()
+        header.unpack(self._response(connection))
+
+        with pytest.raises(SMBException, match="signature could not be verified"):
+            connection.verify_signature(header, self.SESSION_ID)
+
+    def test_unsigned_interim_response_accepted(self, mocker):
+        connection = self._connection(mocker)
+        request = self._request(connection)
+        self._process(mocker, connection, self._response(connection, status=NtStatus.STATUS_PENDING))
+
+        assert connection._t_exc is None
+        assert request.response["status"].get_value() == NtStatus.STATUS_PENDING
+
+    def test_response_command_mismatch_rejected(self, mocker):
+        # A tampered READ response relabelled as SESSION_SETUP to skip signature verification.
+        connection = self._connection(mocker)
+        request = self._request(connection)
+        self._process(mocker, connection, self._response(connection, command=Commands.SMB2_SESSION_SETUP))
+
+        assert isinstance(connection._t_exc, SMBException)
+        assert "Received response with command" in str(connection._t_exc)
+        assert request.response is None
+
+    def test_unencrypted_response_to_encrypted_request_rejected(self, mocker):
+        connection = self._connection(mocker, signing_required=False)
+        request = self._request(connection, encrypted=True)
+        self._process(mocker, connection, self._response(connection))
+
+        assert isinstance(connection._t_exc, SMBException)
+        assert "Received unencrypted response for encrypted request" in str(connection._t_exc)
+        assert request.response is None
+
+    def test_unencrypted_response_to_encrypted_request_rejected_even_if_signed(self, mocker):
+        connection = self._connection(mocker, signing_required=False)
+        request = self._request(connection, encrypted=True)
+        self._process(mocker, connection, self._response(connection, sign=True))
+
+        assert isinstance(connection._t_exc, SMBException)
+        assert request.response is None
