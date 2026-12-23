@@ -273,9 +273,12 @@ class TreeConnect:
         if require_secure_negotiate:
             self._verify_dialect_negotiate()
 
-    def disconnect(self):
+    def disconnect(self, *, timeout: float | None = None) -> None:
         """
         Disconnects the tree connection.
+
+        :param timeout: The time in seconds to wait for the response from the
+            server, waits indefinitely if not set.
         """
         if not self._connected:
             return
@@ -288,7 +291,7 @@ class TreeConnect:
         request = self.session.connection.send(req, sid=self.session.session_id, tid=self.tree_connect_id)
 
         log.info(f"Session: {self.session.username}, Tree: {self.share_name} - Receiving Tree Disconnect response")
-        res = self.session.connection.receive(request)
+        res = self.session.connection.receive(request, timeout=timeout)
         res_disconnect = SMB2TreeDisconnect()
         res_disconnect.unpack(res["data"].get_value())
         log.debug(res_disconnect)

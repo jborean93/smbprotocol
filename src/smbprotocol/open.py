@@ -1,7 +1,10 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
 import logging
+import typing as t
 from collections import OrderedDict
 
 from smbprotocol import MAX_PAYLOAD_SIZE, Dialects
@@ -31,6 +34,9 @@ from smbprotocol.structure import (
     Structure,
     StructureField,
 )
+
+if t.TYPE_CHECKING:
+    from smbprotocol.connection import Request
 
 log = logging.getLogger(__name__)
 
@@ -1549,7 +1555,31 @@ class Open:
         results = SMB2QueryDirectoryRequest.unpack_response(file_cl, data)
         return results
 
-    def close(self, get_attributes=False, send=True):
+    @t.overload
+    def close(
+        self,
+        get_attributes: bool = ...,
+        send: t.Literal[True] = ...,
+        *,
+        timeout: float | None = ...,
+    ) -> SMB2CloseResponse | None: ...
+
+    @t.overload
+    def close(
+        self,
+        get_attributes: bool = ...,
+        *,
+        send: t.Literal[False],
+        timeout: float | None = ...,
+    ) -> tuple[SMB2CloseRequest, t.Callable[[Request], SMB2CloseResponse | None]]: ...
+
+    def close(
+        self,
+        get_attributes: bool = False,
+        send: bool = True,
+        *,
+        timeout: float | None = None,
+    ) -> SMB2CloseResponse | tuple[SMB2CloseRequest, t.Callable[[Request], SMB2CloseResponse | None]] | None:
         """
         Closes an opened file.
 
@@ -1563,11 +1593,14 @@ class Open:
             the close and set them on the Open object
         :param send: Whether to send the request in the same call or return the
             message to the caller and the unpack function
-        :return: SMB2CloseResponse message received from the server
+        :param timeout: The time in seconds to wait for the response if
+            send=True, waits indefinitely if not set.
+        :return: SMB2CloseResponse message received from the server, or None if
+            the file was already closed
         """
         # it is already closed and this isn't for an out of band request
         if not self._connected and send:
-            return
+            return None
 
         close = SMB2CloseRequest()
 
@@ -1586,19 +1619,19 @@ class Open:
         )
         log.debug(close)
         request = self.connection.send(close, self.tree_connect.session.session_id, self.tree_connect.tree_connect_id)
-        return self._close_response(request)
+        return self._close_response(request, timeout=timeout)
 
-    def _close_response(self, request):
+    def _close_response(self, request: Request, *, timeout: float | None = None) -> SMB2CloseResponse | None:
         log.info(
             "Session: %s, Tree Connect: %s - receiving SMB2 Close Response",
             self.tree_connect.session.username,
             self.tree_connect.share_name,
         )
         try:
-            response = self.connection.receive(request)
+            response = self.connection.receive(request, timeout=timeout)
         except FileClosed:
             # already closed server-side
-            return
+            return None
         else:
             c_resp = SMB2CloseResponse()
             c_resp.unpack(response["data"].get_value())

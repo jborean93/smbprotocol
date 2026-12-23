@@ -405,11 +405,13 @@ class Session:
             log.info("Verifying the SMB Setup Session signature as auth is successful")
             self.connection.verify_signature(response, self.session_id, force=True)
 
-    def disconnect(self, close=True, timeout=None):
+    def disconnect(self, close: bool = True, timeout: float | None = None) -> None:
         """
         Logs off the session
 
         :param close: Will close all tree connects in a session
+        :param timeout: The time in seconds to wait for each response from the
+            server, waits indefinitely if not set.
         """
         if not self._connected:
             # already disconnected so let's return
@@ -417,10 +419,10 @@ class Session:
 
         if close:
             for open in list(self.open_table.values()):
-                open.close(False)
+                open.close(False, timeout=timeout)
 
             for tree in list(self.tree_connect_table.values()):
-                tree.disconnect()
+                tree.disconnect(timeout=timeout)
 
         log.info("Session: %s - Logging off of SMB Session", self.username)
         logoff = SMB2Logoff()
