@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import atexit
 import logging
 import ntpath
 import uuid
@@ -469,12 +468,11 @@ def register_session(
     return session
 
 
-# Make sure we run the function to close all the sessions when we exit Python
 def reset_connection_cache(fail_on_error=True, connection_cache=None):
     """
     Closes all the connections/sessions that have been pooled in the SMB Client. This allows a user to reset their
-    client in case of an unknown problem or they just wish to reset all the connections. It is also run on exit of the
-    Python interpreter to ensure the SMB connections are closed.
+    client in case of an unknown problem or they just wish to reset all the connections. This is not run when Python
+    exits, the server cleans up the sessions when the connections are closed by the process ending.
     """
     if connection_cache is None:
         connection_cache = _SMB_CONNECTIONS
@@ -488,6 +486,3 @@ def reset_connection_cache(fail_on_error=True, connection_cache=None):
                 raise
             else:
                 log.warning("Failed to close connection %s", name, exc_info=e)
-
-
-atexit.register(reset_connection_cache, fail_on_error=False)

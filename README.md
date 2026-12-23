@@ -203,6 +203,10 @@ If you wish to reset the cache you can either start a new Python process or
 call `smbclient.reset_connection_cache()` to close all the connections that
 have been cached by the client.
 
+Files should be closed when they are no longer needed, for example by using a
+`with` block. Any data that has not been flushed can be lost if a file is still
+open when Python exits.
+
 
 ## Logging
 

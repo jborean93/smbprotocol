@@ -1123,6 +1123,14 @@ class TestConnection:
         with pytest.raises(SMBConnectionClosed):
             connection.receive(None)
 
+    def test_receive_when_python_is_shutting_down(self, mocker):
+        # The worker thread is not running at this point so the response would never be received.
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        mocker.patch("smbprotocol.connection.sys.is_finalizing", return_value=True)
+
+        with pytest.raises(SMBException, match="Python is shutting down"):
+            connection.receive(None)
+
     def test_receive_from_worker_thread_raises(self, mocker):
         # receive() on the worker thread would wait for an event only the worker can set.
         connection = Connection(uuid.uuid4(), "server", 445, True)
