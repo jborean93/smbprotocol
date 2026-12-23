@@ -9,6 +9,7 @@ import hmac
 import logging
 import os
 import struct
+import sys
 import threading
 import time
 import typing as t
@@ -1041,6 +1042,11 @@ class Connection:
         :param resolve_symlinks: Set to automatically resolve symlinks in the path when opening a file or directory.
         :return: SMB2HeaderResponse of the received message
         """
+        # The worker is a daemon thread which no longer runs once Python is shutting down. The response will never be
+        # delivered so waiting for it, for example when a file that was left open is closed, would hang the process.
+        if sys.is_finalizing():
+            raise SMBException("Cannot receive a response from the server as Python is shutting down")
+
         # Only the worker thread delivers responses, so calling receive() from it would wait
         # on an event only it can set.
         worker = self._t_worker
