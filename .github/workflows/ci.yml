@@ -2,7 +2,7 @@ name: Test smbprotocol
 on:
   push:
     branches:
-    - master
+    - main
     tags:
     # A version tag also drafts its GitHub release with the sdist and wheel,
     # publishing that draft publishes to PyPI (publish.yml). Tag the release
@@ -18,7 +18,7 @@ on:
 
   pull_request:
     branches:
-    - master
+    - main
     paths-ignore:
     - CHANGELOG.md
     - LICENSE
