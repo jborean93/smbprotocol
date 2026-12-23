@@ -9,6 +9,7 @@
   * The socket is now always closed even if the server does not respond
   * Added the `timeout` kwarg to `Open.close` and `TreeConnect.disconnect`
 * Fix the `timeout` for `Connection.receive` being rounded down to whole seconds with a minimum of 1 second, it can now also be a float
+* Fix `truncate()` without a size on a file from `smbclient.open_file` removing all the content of the file, it now truncates the file at the current position
 
 ## 1.18.0 - 2026-12-23
 
