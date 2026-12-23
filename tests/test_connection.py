@@ -1123,6 +1123,32 @@ class TestConnection:
         with pytest.raises(SMBConnectionClosed):
             connection.receive(None)
 
+    def test_disconnect_closes_socket_on_failure(self, mocker):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        connection.transport = mocker.MagicMock(connected=True)
+        session = mocker.MagicMock()
+        session.disconnect.side_effect = SMBException("timeout")
+        connection.session_table[1] = session
+
+        with pytest.raises(SMBException, match="timeout"):
+            connection.disconnect(timeout=5)
+
+        session.disconnect.assert_called_once_with(True, timeout=5)
+        connection.transport.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("timeout", [0, 0.5, 2, 2.5])
+    def test_receive_timeout_is_not_rounded(self, mocker, timeout):
+        connection = Connection(uuid.uuid4(), "server", 445, True)
+        mocker.patch.object(connection, "_check_worker_running")
+        mocker.patch("smbprotocol.connection.time.time", side_effect=[100.0, 100.1])
+        request = mocker.MagicMock()
+        request.response_event.wait.return_value = False
+
+        with pytest.raises(SMBException, match=f"Connection timeout of {timeout} seconds exceeded"):
+            connection.receive(request, timeout=timeout)
+
+        request.response_event.wait.assert_called_once_with(timeout=pytest.approx(max(timeout - 0.1, 0)))
+
     def test_receive_when_python_is_shutting_down(self, mocker):
         # The worker thread is not running at this point so the response would never be received.
         connection = Connection(uuid.uuid4(), "server", 445, True)

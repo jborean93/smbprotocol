@@ -970,7 +970,7 @@ class Connection:
                 elif context_type == NegotiateContextType.SMB2_SIGNING_CAPABILITIES:
                     self.signing_algorithm_id = context["data"]["signing_algorithms"][0]
 
-    def disconnect(self, close=True, timeout=None):
+    def disconnect(self, close: bool = True, timeout: float | None = None) -> None:
         """
         Closes the connection as well as logs off any of the
         Disconnects the TCP connection and shuts down the socket listener
@@ -978,16 +978,21 @@ class Connection:
 
         :param close: Will close all sessions in the connection as well as the
             tree connections of each session.
+        :param timeout: The time in seconds to wait for each response from the
+            server, waits indefinitely if not set. The connection is still
+            closed if a response is not received in time.
         """
-        # We cannot close the session or tree if the socket has been closed.
-        if close and self.transport.connected:
-            for session in list(self.session_table.values()):
-                session.disconnect(True, timeout=timeout)
+        try:
+            # We cannot close the session or tree if the socket has been closed.
+            if close and self.transport.connected:
+                for session in list(self.session_table.values()):
+                    session.disconnect(True, timeout=timeout)
 
-        log.info("Disconnecting transport connection")
-        self.transport.close()
-        if self._t_worker and self._t_worker.ident != threading.get_ident():
-            self._t_worker.join(timeout=2)
+        finally:
+            log.info("Disconnecting transport connection")
+            self.transport.close()
+            if self._t_worker and self._t_worker.ident != threading.get_ident():
+                self._t_worker.join(timeout=2)
 
     def send(
         self, message, sid=None, tid=None, credit_request=None, message_id=None, async_id=None, force_signature=False
@@ -1030,7 +1035,13 @@ class Connection:
         """
         return self._send(messages, session_id=sid, tree_id=tid, related=related)
 
-    def receive(self, request, wait=True, timeout=None, resolve_symlinks=True):
+    def receive(
+        self,
+        request: Request,
+        wait: bool = True,
+        timeout: float | None = None,
+        resolve_symlinks: bool = True,
+    ) -> SMB2HeaderResponse:
         """
         Polls the message buffer of the TCP connection and waits until a valid
         message is received based on the message_id passed in.
@@ -1038,7 +1049,8 @@ class Connection:
         :param request: The Request object to wait get the response for
         :param wait: Wait for the final response in the case of a STATUS_PENDING response, the pending response is
             returned in the case of wait=False
-        :param timeout: Set a timeout used while waiting for the final response from the server.
+        :param timeout: The time in seconds to wait for the final response from the server, waits indefinitely if not
+            set.
         :param resolve_symlinks: Set to automatically resolve symlinks in the path when opening a file or directory.
         :return: SMB2HeaderResponse of the received message
         """
@@ -1067,7 +1079,7 @@ class Connection:
         start_time = time.time()
         try:
             while True:
-                iter_timeout = int(max(timeout - (time.time() - start_time), 1)) if timeout is not None else None
+                iter_timeout = max(timeout - (time.time() - start_time), 0) if timeout is not None else None
                 if not request.response_event.wait(timeout=iter_timeout):
                     value = request.message["message_id"].get_value()
                     raise SMBException(

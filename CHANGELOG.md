@@ -5,6 +5,10 @@
 * Fix Python hanging on exit when waiting for a response from the server that will never be received
   * `Connection.receive` now raises an `SMBException` if called when Python is shutting down, for example when a file or connection that was left open is cleaned up
   * `smbclient` no longer logs off its sessions on exit as this could hang if the server was not responding, the server cleans them up once the connection is closed. Call `smbclient.reset_connection_cache()` to log off before exiting
+* Fix the timeout for `Connection.disconnect` and `smbclient.delete_session` only being used for the session logoff and not when closing the files and shares before it
+  * The socket is now always closed even if the server does not respond
+  * Added the `timeout` kwarg to `Open.close` and `TreeConnect.disconnect`
+* Fix the `timeout` for `Connection.receive` being rounded down to whole seconds with a minimum of 1 second, it can now also be a float
 
 ## 1.18.0 - 2026-12-23
 
