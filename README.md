@@ -3,9 +3,9 @@ SMBv2 and v3 Client for Python.
 
 
 [![Test workflow](https://github.com/jborean93/smbprotocol/actions/workflows/ci.yml/badge.svg)](https://github.com/jborean93/smbprotocol/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/jborean93/smbprotocol/branch/master/graph/badge.svg)](https://codecov.io/gh/jborean93/smbprotocol)
+[![codecov](https://codecov.io/gh/jborean93/smbprotocol/branch/main/graph/badge.svg)](https://codecov.io/gh/jborean93/smbprotocol)
 [![PyPI version](https://badge.fury.io/py/smbprotocol.svg)](https://badge.fury.io/py/smbprotocol)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/jborean93/smbprotocol/blob/master/LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/jborean93/smbprotocol/blob/main/LICENSE)
 
 SMB is a network file sharing protocol and has numerous iterations over the
 years. This library implements the SMBv2 and SMBv3 protocol based on the
