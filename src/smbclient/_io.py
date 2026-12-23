@@ -551,13 +551,17 @@ class SMBRawIO(io.RawIOBase):
         """
         return self._offset
 
-    def truncate(self, size):
+    def truncate(self, size=None):
         """
         Truncate the file to at most size bytes and return the truncated size.
 
         Size defaults to the current file position, as returned by tell().
-        The current file position is changed to the value of size.
+        The current file position is not changed.
         """
+        # The buffered and text wrappers pass None when their truncate() is called without a size.
+        if size is None:
+            size = self._offset
+
         with SMBFileTransaction(self) as transaction:
             eof_info = FileEndOfFileInformation()
             eof_info["end_of_file"] = size

@@ -54,6 +54,24 @@ def test_del_emits_resource_warning_for_leaked_handle(raw):
         raw.__del__()
 
 
+@pytest.mark.parametrize("mode, buffering", [("r+b", 0), ("r+b", -1), ("wb", -1), ("w", -1)])
+def test_truncate_defaults_to_current_position(mocker, mode, buffering):
+    mocker.patch.object(io, "get_smb_tree", side_effect=lambda path, **kwargs: (mocker.MagicMock(), path))
+    mock_open = mocker.patch.object(io, "Open").return_value
+    mock_open.end_of_file = 10
+    mock_set_info = mocker.patch.object(io, "set_info")
+
+    with smbclient.open_file(r"\\server\share\file.txt", mode=mode, buffering=buffering) as fd:
+        fd.seek(4)
+
+        assert fd.truncate() == 4
+        assert fd.tell() == 4
+
+    mock_set_info.assert_called_once()
+    assert mock_set_info.call_args.args[1]["end_of_file"].get_value() == 4
+    assert mock_open.end_of_file == 4
+
+
 def _dir_entry(name, info_class=FileIdFullDirectoryInformation):
     entry = info_class()
     entry["file_name"] = name.encode("utf-16-le")

@@ -1739,6 +1739,19 @@ def test_truncate_file(smb_share):
     assert actual == b"\x01\x02\x00\x00"
 
 
+def test_truncate_open_file_at_current_position(smb_share):
+    filename = "%s\\file.txt" % smb_share
+    with smbclient.open_file(filename, mode="wb") as fd:
+        fd.write(b"old content")
+
+    with smbclient.open_file(filename, mode="r+b") as fd:
+        fd.write(b"new")
+        assert fd.truncate() == 3
+
+    with smbclient.open_file(filename, mode="rb") as fd:
+        assert fd.read() == b"new"
+
+
 def test_unlink_file(smb_share):
     filename = "%s\\delete-me.txt" % smb_share
 
