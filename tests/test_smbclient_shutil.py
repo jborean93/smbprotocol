@@ -1640,3 +1640,20 @@ def test_copytree_closes_scandir_iterator_on_unhandled_exception(monkeypatch, st
         copytree(r"\\server\share\src", r"\\server\share\dst")
 
     assert closes == [True]
+
+
+def test_copyfile_symlink_passes_session_kwargs(mocker):
+    src = r"\\server\share\src"
+    dst = r"\\server\share\dst"
+    target = r"\\server\share\target"
+
+    mock_islink = mocker.patch("smbclient.shutil.islink", return_value=True)
+    mock_readlink = mocker.patch("smbclient.shutil.readlink", return_value=target)
+    mock_symlink = mocker.patch("smbclient.shutil.symlink")
+
+    actual = copyfile(src, dst, follow_symlinks=False, username="user", port=1445)
+
+    assert actual == dst
+    mock_islink.assert_called_once_with(src, username="user", port=1445)
+    mock_readlink.assert_called_once_with(src, username="user", port=1445)
+    mock_symlink.assert_called_once_with(target, dst, username="user", port=1445)

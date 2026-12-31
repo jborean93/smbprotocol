@@ -160,7 +160,7 @@ def copyfile(src, dst, follow_symlinks=True, **kwargs):
         if src_root != dst_root:
             raise ValueError("Cannot copy a symlink on different roots.")
 
-        symlink_func(readlink_func(src), dst, **src_kwargs)
+        symlink_func(readlink_func(src, **src_kwargs), dst, **src_kwargs)
         return dst
 
     if src_root is None and dst_root is None:
